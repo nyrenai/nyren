@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "msg": "reply",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "command_id": "cmd-0001",
+  "ok": true,
+  "detail": "killed pid 4242 (sh)"
+}

@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-402",
+    "incident_id": "inc-4c4c4544-a3f9c2-4",
+    "ts": "2026-12-03T12:11:02.534Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "contained",
+    "data": {
+      "action": "freeze",
+      "target": "pid 5302 (harness-sleep)",
+      "timings": {
+        "event_ns": 4583495102114,
+        "prefilter_us": 98,
+        "path": "guard",
+        "rule": "no_exec_from_tmp",
+        "judge_wait_us": 1260,
+        "judge_us": 455120,
+        "freeze_us": 301,
+        "event_to_freeze_us": 410
+      }
+    }
+  }
+}

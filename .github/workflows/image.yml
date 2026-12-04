@@ -1,0 +1,48 @@
+name: Ubuntu image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/**
+      - .github/workflows/image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubuntu-image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build and publish Ubuntu 24.04 image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image
+        run: packaging/image.sh
+
+      - name: First-boot test
+        run: packaging/image-test.sh dist/image/nyren-ubuntu-24.04-amd64.qcow2
+
+      - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: dist/image
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "::warning::R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY not set, skipping upload to nyren-mirror"
+            exit 0
+          fi
+          s3() { aws s3 cp --endpoint-url "https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com" --only-show-errors "$@"; }
+          s3 nyren-ubuntu-24.04-amd64.qcow2 s3://nyren-mirror/ubuntu/24.04/nyren-ubuntu-24.04-amd64.qcow2 --content-type application/octet-stream
+          s3 SHA256SUMS s3://nyren-mirror/ubuntu/24.04/SHA256SUMS --content-type text/plain --cache-control no-cache
+          s3 latest.json s3://nyren-mirror/ubuntu/24.04/latest.json --content-type application/json --cache-control no-cache

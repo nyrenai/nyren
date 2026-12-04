@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-401",
+    "incident_id": "inc-4c4c4544-a3f9c2-4",
+    "ts": "2026-12-03T12:11:02.079Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "anomaly_detected",
+    "data": {
+      "lane": "process",
+      "signal": "harness-sleep exec /tmp/harness-sleep",
+      "process": "harness-sleep",
+      "score": 1.0,
+      "detector": "rule:no_exec_from_tmp",
+      "reason": "rule no_exec_from_tmp matched",
+      "kind": "suspicious_exec",
+      "target": { "pid": 5302, "comm": "harness-sleep", "unit": "harness-svc.service" },
+      "frozen": true,
+      "timings": {
+        "event_ns": 4583495102114,
+        "prefilter_us": 98,
+        "path": "guard",
+        "rule": "no_exec_from_tmp",
+        "freeze_us": 301,
+        "event_to_freeze_us": 410
+      },
+      "thawable": false
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-101",
+    "ts": "2026-12-03T12:00:00.250Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "signal_batch",
+    "data": {
+      "window_ms": 250,
+      "counts": { "process": 12, "file": 340, "network": 27, "memory": 3 },
+      "score": 0.04
+    }
+  }
+}

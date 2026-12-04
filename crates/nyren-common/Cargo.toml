@@ -1,0 +1,9 @@
+[package]
+name = "nyren-common"
+description = "Event layouts shared by the eBPF programs and nyrend"
+version.workspace = true
+edition.workspace = true
+# Compiled into the kernel programs, which need a GPL-compatible licence.
+license = "MIT OR GPL-2.0"
+repository.workspace = true
+publish.workspace = true

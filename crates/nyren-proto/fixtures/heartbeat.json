@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "msg": "heartbeat",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "seq": 42,
+  "ts": "2026-12-03T12:00:00.000Z",
+  "agent_version": "0.1.0",
+  "enforcing": true,
+  "frozen": 0
+}

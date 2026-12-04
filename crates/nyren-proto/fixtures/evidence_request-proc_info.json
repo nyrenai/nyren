@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "msg": "evidence_request",
+  "command_id": "cmd-0102",
+  "incident_id": "inc-4c4c4544-a3f9c2-1",
+  "query": {
+    "op": "proc_info"
+  }
+}

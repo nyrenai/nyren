@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "msg": "fp_verdict",
+  "check_id": "fp-inc-4c4c4544-a3f9c2-8-1",
+  "incident_id": "inc-4c4c4544-a3f9c2-8",
+  "approved": false,
+  "verdict": "likely_malicious",
+  "confidence": 0.9,
+  "reasons": "The script downloads and runs a binary from an unknown host.",
+  "model": "glm-5-4",
+  "ms": 1980,
+  "refused": "verdict_likely_malicious"
+}

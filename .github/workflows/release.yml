@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and release, e.g. v0.1.2 (must match the workspace version)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build nyrend and draft the release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Check the version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG does not match workspace version $version"; exit 1; }
+
+      - name: Build
+        run: packaging/build.sh
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ./nyrend --version
+          sha256sum nyrend > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" dist/nyrend dist/SHA256SUMS --draft --verify-tag \
+            --title "nyrend ${TAG#v}" \
+            --notes "Prebuilt \`nyrend\` for Ubuntu 24.04 x86_64, built with \`packaging/build.sh\` from $(git rev-parse --short HEAD)."

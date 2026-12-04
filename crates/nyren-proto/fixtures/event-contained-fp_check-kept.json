@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-412",
+    "incident_id": "inc-4c4c4544-a3f9c2-8",
+    "ts": "2026-12-04T09:13:10.050Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "contained",
+    "data": {
+      "action": "fp_check",
+      "target": "pid 5420 (curl)",
+      "actor": "vm",
+      "reason": "The script downloads and runs a binary from an unknown host.",
+      "fp_check": {
+        "verdict": "likely_malicious",
+        "confidence": 0.9,
+        "model": "glm-5-4",
+        "thawed": false,
+        "blocked": "not_approved:verdict_likely_malicious",
+        "freeze_to_answer_ms": 2105
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-201",
+    "incident_id": "inc-4c4c4544-a3f9c2-2",
+    "ts": "2026-12-03T12:05:00.000Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "anomaly_detected",
+    "data": {
+      "lane": "file",
+      "signal": "open(\"/etc/shadow\", O_RDONLY) by cat",
+      "process": "cat (pid 5120)",
+      "score": 0.81,
+      "detector": "prefilter rule: credential files",
+      "reason": "A non-root login shell child read the shadow password file.",
+      "kind": "credential_access",
+      "target": { "pid": 5120, "comm": "cat" },
+      "frozen": false
+    }
+  }
+}

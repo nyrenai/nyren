@@ -1,0 +1,7 @@
+[
+ {
+  "file": "credential_hunt_from_node.jsonl",
+  "malicious": true,
+  "kind": "credential_access"
+ }
+]

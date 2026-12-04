@@ -1,0 +1,67 @@
+{
+  "v": 1,
+  "msg": "fp_check",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "check_id": "fp-inc-4c4c4544-a3f9c2-9-1",
+  "incident_id": "inc-4c4c4544-a3f9c2-9",
+  "context": {
+    "incident": {
+      "path": "rule",
+      "rule": "no_exec_from_tmp",
+      "kind": "suspicious_exec",
+      "prior": 0.9,
+      "model": "",
+      "score": 0.9,
+      "threshold": 0.0,
+      "reason": "rule no_exec_from_tmp matched",
+      "target": {
+        "pid": 6120,
+        "comm": "cleanup.sh",
+        "unit": "run-r7c2.service"
+      },
+      "min_confidence": 0.95,
+      "rule_text": "name = \"no_exec_from_tmp\"\nevent = \"exec\"\npath_prefix = [\"/tmp/\", \"/var/tmp/\", \"/dev/shm/\"]\nparent = []\nkind = \"suspicious_exec\"\naction = \"freeze\"\nthawable = false\n"
+    },
+    "window": [
+      {
+        "ts": "2026-12-04T10:02:11.400Z",
+        "pid": 6120,
+        "ppid": 6111,
+        "comm": "cleanup.sh",
+        "exe": "/usr/bin/bash",
+        "uid": 0,
+        "unit": "run-r7c2.service",
+        "op": "exec",
+        "path": "/var/tmp/e2e-jobs/cleanup.sh",
+        "argv": [
+          "/var/tmp/e2e-jobs/cleanup.sh"
+        ]
+      }
+    ],
+    "history": [],
+    "processes": [
+      {
+        "pid": 6111,
+        "comm": "systemd-run",
+        "exe": "/usr/bin/systemd-run",
+        "uid": 0,
+        "unit": "run-r7c2.service",
+        "cmdline": "systemd-run --unit=e2e-cleanup /var/tmp/e2e-jobs/cleanup.sh"
+      }
+    ],
+    "unit": null,
+    "files": [],
+    "profile": "Host profile 'build'. Its operators run a nightly cleanup script from /var/tmp/e2e-jobs.",
+    "profile_expects": {
+      "persistence_paths": [],
+      "egress": [],
+      "units": []
+    },
+    "recent": {
+      "stored_events_of_unit": 3,
+      "fp_checks_this_target": 0
+    },
+    "hard_indicators": [],
+    "evidence_access": "incident"
+  }
+}

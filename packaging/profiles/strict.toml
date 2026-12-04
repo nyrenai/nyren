@@ -1,0 +1,21 @@
+# Expects nothing beyond the operating system. A remote command agent running sudo or docker is flagged.
+name = "strict"
+about = "A plain server: nothing beyond the operating system and its own services is expected."
+# The operating system's own units, by exact name with a packaged unit file (built in).
+expect_core = true
+
+# What may freeze. rules-then-model (default): rules and guards at once, then the model's verdict
+# at or above the threshold. Opt-in: rules-only (the model is not loaded), advisory (the model
+# scores and reports, only rules and guards freeze) or model-only (every candidate, rules and rule
+# packs included, goes to the model). The host guards (ld.so.preload write, reverse-shell shape,
+# nyrend tamper) freeze in every mode. nyrend --decision-mode overrides it.
+decision_mode = "rules-then-model"
+
+# Opt-in rule packs that freeze like a rule: persistence, credential-access, download-exec,
+# web-shell (see rules-only-wide.toml). base is always on.
+rule_packs = ["base"]
+
+# Ubuntu's stock boot-time recovery check.
+[[expect]]
+unit = "friendly-recovery.service"
+note = "stock Ubuntu boot service"

@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-430",
+    "incident_id": "inc-4c4c4544-a3f9c2-9",
+    "ts": "2026-12-04T09:13:10.050Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "contained",
+    "data": {
+      "action": "fp_check",
+      "target": "pid 6120 (cleanup.sh)",
+      "thawable": false,
+      "actor": "vm",
+      "reason": "A script run from a world-writable directory by a transient unit; nothing in the host profile mentions it.",
+      "fp_check": {
+        "verdict": "unclear",
+        "confidence": 0.6,
+        "model": "glm-5-4",
+        "thawed": false,
+        "blocked": "not_approved:verdict_unclear",
+        "freeze_to_answer_ms": 1830,
+        "attempts": 1
+      },
+      "validated": true
+    }
+  }
+}

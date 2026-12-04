@@ -1,0 +1,42 @@
+#!/bin/bash
+# nyren incident hook: tells the local proxy to hold or release requests for a unit.
+# nyrend runs it as: nyren-proxy-hook <event> <unit> <incident>
+#   freeze           hold new requests (they wait in the proxy, not in the frozen service)
+#   thaw             release them
+#   kill, stop_unit  keep holding until the service answers again (the fixed one, once deployed)
+# Install root-owned, mode 0700, and set its path as incident_hook in /etc/nyren/profile.toml.
+# /etc/nyren/proxy-hold.conf maps units to proxies, one per line:
+#   <unit> haproxy <backend>/<server>
+#   <unit> nginx <upstream>
+set -u
+event=${1:?event} unit=${2:?unit} incident=${3:-}
+conf=${NYREN_PROXY_HOLD_CONF:-/etc/nyren/proxy-hold.conf}
+haproxy_sock=${HAPROXY_SOCK:-/run/haproxy/admin.sock}
+nginx_sock=${NGINX_HOLD_SOCK:-/run/nginx-nyren/hold.sock}
+
+haproxy() {
+    printf '%s\n' "$1" | socat -t 2 - "UNIX-CONNECT:$haproxy_sock"
+}
+
+nginx() {
+    curl -fsS -m 2 --unix-socket "$nginx_sock" "http://localhost/hold?upstream=$1&state=$2"
+}
+
+[ -r "$conf" ] || exit 0
+rc=0
+while read -r u kind obj _; do
+    [ "$u" = "$unit" ] || continue
+    case $kind:$event in
+        haproxy:freeze) out=$(haproxy "set server $obj state maint") ;;
+        haproxy:thaw) out=$(haproxy "set server $obj state ready; set server $obj health up") ;;
+        # Out of MAINT, then DOWN at once: the health check brings it UP when the fixed service
+        # answers. (A health change made while in MAINT is lost when MAINT ends.)
+        haproxy:kill | haproxy:stop_unit) out=$(haproxy "set server $obj state ready; set server $obj health down") ;;
+        nginx:freeze) out=$(nginx "$obj" frozen) ;;
+        nginx:thaw) out=$(nginx "$obj" release) ;;
+        nginx:kill | nginx:stop_unit) out=$(nginx "$obj" down) ;;
+        *) continue ;;
+    esac || rc=1
+    logger -t nyren-proxy-hook "$event $unit $incident: $kind $obj ${out//$'\n'/ }"
+done < <(grep -v '^\s*#' "$conf")
+exit $rc

@@ -1,0 +1,26 @@
+[package]
+name = "nyren-ebpf"
+description = "Kernel programs for the nyren sensor"
+version = "0.0.0"
+edition = "2024"
+# Kernel programs need a GPL-compatible licence to use GPL-only helpers and BPF-LSM.
+license = "MIT OR GPL-2.0"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.1.1"
+nyren-common = { path = "../nyren-common" }
+
+[[bin]]
+name = "nyren-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = 2
+codegen-units = 1
+
+[workspace]

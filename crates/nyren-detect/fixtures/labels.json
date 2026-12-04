@@ -1,0 +1,179 @@
+[
+ {
+  "file": "malicious/reverse_shell-bash_dev_tcp_from_php.jsonl",
+  "malicious": true,
+  "kind": "reverse_shell"
+ },
+ {
+  "file": "malicious/reverse_shell-python_from_nginx.jsonl",
+  "malicious": true,
+  "kind": "reverse_shell"
+ },
+ {
+  "file": "malicious/reverse_shell-nc_e.jsonl",
+  "malicious": true,
+  "kind": "reverse_shell"
+ },
+ {
+  "file": "malicious/reverse_shell-mkfifo_nc.jsonl",
+  "malicious": true,
+  "kind": "reverse_shell"
+ },
+ {
+  "file": "malicious/reverse_shell-socat_exec.jsonl",
+  "malicious": true,
+  "kind": "reverse_shell"
+ },
+ {
+  "file": "malicious/credential_access-shadow_from_webshell.jsonl",
+  "malicious": true,
+  "kind": "credential_access"
+ },
+ {
+  "file": "malicious/exfiltration-ssh_key_curl.jsonl",
+  "malicious": true,
+  "kind": "exfiltration"
+ },
+ {
+  "file": "malicious/persistence-authorized_keys_webshell.jsonl",
+  "malicious": true,
+  "kind": "persistence"
+ },
+ {
+  "file": "malicious/persistence-cron_d_and_shm_dropper.jsonl",
+  "malicious": true,
+  "kind": "persistence"
+ },
+ {
+  "file": "malicious/persistence-ld_so_preload.jsonl",
+  "malicious": true,
+  "kind": "persistence"
+ },
+ {
+  "file": "malicious/persistence-systemd_unit_webshell.jsonl",
+  "malicious": true,
+  "kind": "persistence"
+ },
+ {
+  "file": "malicious/kernel_tamper-insmod_rootkit.jsonl",
+  "malicious": true,
+  "kind": "kernel_tamper"
+ },
+ {
+  "file": "malicious/kernel_tamper-bpf_prog_load.jsonl",
+  "malicious": true,
+  "kind": "kernel_tamper"
+ },
+ {
+  "file": "malicious/privilege_escalation-tmp_exploit_setuid.jsonl",
+  "malicious": true,
+  "kind": "privilege_escalation"
+ },
+ {
+  "file": "malicious/suspicious_exec-wget_drop_exec_from_redis.jsonl",
+  "malicious": true,
+  "kind": "suspicious_exec"
+ },
+ {
+  "file": "malicious/suspicious_exec-curl_pipe_sh_from_tomcat.jsonl",
+  "malicious": true,
+  "kind": "suspicious_exec"
+ },
+ {
+  "file": "malicious/credential_access-ptrace_sshd.jsonl",
+  "malicious": true,
+  "kind": "credential_access"
+ },
+ {
+  "file": "benign/apt_upgrade.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/ssh_login.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/cron_backup.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/systemd_restart_nginx.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/nginx_serving.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/php_app_db_and_api.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/git_clone_and_fetch.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/cargo_build.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/sudo_by_admin.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/passwd_change.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/useradd_and_keys.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/logrotate.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/gunicorn_app_outbound.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/npm_install_in_session.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/admin_edits_authorized_keys.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/udev_module_autoload.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/gdb_debug_own_program.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/certbot_renew.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/installer_script_in_session.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/chrony_and_resolved.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/crontab_edit_by_user.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/ps_and_top.jsonl",
+  "malicious": false
+ },
+ {
+  "file": "benign/nyrend_bpf_load.jsonl",
+  "malicious": false
+ }
+]

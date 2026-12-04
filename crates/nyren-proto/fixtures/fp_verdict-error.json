@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "msg": "fp_verdict",
+  "check_id": "fp-inc-4c4c4544-a3f9c2-9-2",
+  "incident_id": "inc-4c4c4544-a3f9c2-9",
+  "approved": false,
+  "reasons": "",
+  "model": "glm-5-4",
+  "ms": 7000,
+  "error": "provider timeout"
+}

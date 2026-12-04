@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Install nyrend on Ubuntu 24.04 and start it. Idempotent.
+# usage: sudo ./install.sh [--profile strict|boat] [--self-protect] [--licence <key>] [model path or URL] [control plane host:port]
+# --licence (or --license) writes the key to /etc/nyren/licence.env (0600); a re-run without it keeps that file.
+# The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
+# or boat on a Boat sandbox (ascii-agent.service).
+# --self-protect turns on BPF-LSM self-protection (--enforce) and adds bpf to the kernel's LSM list.
+# The model defaults to Granite 4.0 350M Q4_K_M, downloaded from the vendor.
+# Set TS_AUTHKEY_FILE to a file holding a Tailscale auth key to join the tailnet first.
+# Set NYREN_NO_START=1 to enable the unit without starting it (image builds).
+set -euo pipefail
+
+[ "$(id -u)" = 0 ] || exec sudo TS_AUTHKEY_FILE="${TS_AUTHKEY_FILE:-}" NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@"
+
+here=$(cd "$(dirname "$0")" && pwd)
+profile=strict
+profile_given=
+self_protect=
+licence=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile) profile=$2; profile_given=1; shift 2 ;;
+    --self-protect) self_protect=1; shift ;;
+    --licence|--license) licence=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+model=${1:-https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf}
+control_plane=${2:-}
+
+if [ -n "${TS_AUTHKEY_FILE:-}" ]; then
+  if ! command -v tailscale >/dev/null; then
+    . /etc/os-release
+    curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+    apt-get update -qq
+    apt-get install -y -qq tailscale
+  fi
+  tailscale up --auth-key "file:$TS_AUTHKEY_FILE" --hostname "$(hostname)" --advertise-tags=tag:nyren-vm
+else
+  echo "install.sh: TS_AUTHKEY_FILE not set, skipping tailscale"
+fi
+
+# A running nyrend freezes whoever writes its files and, with --enforce, refuses the stop signal,
+# unless the kill switch is set; it reports the switch. Set from here until the restart.
+switch=
+if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
+  install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
+fi
+if [ -z "$profile_given" ] && systemctl cat ascii-agent.service >/dev/null 2>&1; then
+  profile=boat
+  echo "Boat agent detected and no --profile given: using the boat profile (--profile <name> picks another)."
+fi
+install -d -m 0755 /etc/nyren /var/lib/nyren
+if [ -n "$licence" ]; then
+  (umask 077; printf 'NYREN_LICENCE_KEY=%s\n' "$licence" > /etc/nyren/licence.env)
+  chown root:root /etc/nyren/licence.env
+  chmod 0600 /etc/nyren/licence.env
+fi
+install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
+install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
+
+case "$model" in
+  http://*|https://*)
+    if [ ! -s /var/lib/nyren/model.gguf ]; then
+      curl -fsSL -o /var/lib/nyren/model.gguf.part "$model"
+      mv /var/lib/nyren/model.gguf.part /var/lib/nyren/model.gguf
+    fi
+    ;;
+  *) install -m 0644 "$model" /var/lib/nyren/model.gguf ;;
+esac
+
+[ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
+# Both names carry the address while released daemons read only NYREN_GATEWAY (see nyrend.env.in).
+# A wss:// address goes in NYREN_CONTROL_PLANE only: released daemons speak TCP only.
+# Without an address, an existing file is left as it is.
+if [ -n "$control_plane" ]; then
+  vars="NYREN_CONTROL_PLANE NYREN_GATEWAY"
+  case "$control_plane" in wss://*) vars=NYREN_CONTROL_PLANE ;; esac
+  for var in $vars; do
+    if grep -q "^$var=" /etc/nyren/nyrend.env; then
+      sed -i "s|^$var=.*|$var=$control_plane|" /etc/nyren/nyrend.env
+    else
+      echo "$var=$control_plane" >> /etc/nyren/nyrend.env
+    fi
+  done
+fi
+sed -i '/^NYREND_ARGS=/s/ *--dry-run//' /etc/nyren/nyrend.env
+if [ -n "$self_protect" ]; then
+  echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=lockdown,capability,landlock,yama,apparmor,bpf"' > /etc/default/grub.d/99-nyren-lsm.cfg
+  update-grub
+  grep -q '^NYREND_ARGS=.*--enforce' /etc/nyren/nyrend.env || sed -i '/^NYREND_ARGS=/s/$/ --enforce/' /etc/nyren/nyrend.env
+  if grep -qw bpf /sys/kernel/security/lsm; then
+    echo "install.sh: self-protection on (bpf LSM active). Kill switch: touch /run/nyren/disable-enforce"
+  else
+    echo "install.sh: self-protection set; reboot needed before it is active (bpf is not in the LSM list yet). Kill switch: touch /run/nyren/disable-enforce"
+  fi
+fi
+
+install -m 0644 "$here/nyren.slice" /etc/systemd/system/nyren.slice
+install -m 0644 "$here/nyrend.service" /etc/systemd/system/nyrend.service
+systemctl enable nyrend
+if [ -n "${NYREN_NO_START:-}" ]; then
+  [ -n "$switch" ] && rm -f /run/nyren/disable-enforce
+  exit 0
+fi
+systemctl daemon-reload
+systemctl restart nyrend
+[ -n "$switch" ] && rm -f /run/nyren/disable-enforce
+systemctl --no-pager status nyrend | head -n 5

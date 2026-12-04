@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "msg": "evidence",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "command_id": "cmd-0101",
+  "incident_id": "inc-4c4c4544-a3f9c2-1",
+  "ok": true,
+  "result": {
+    "path": "/srv/app/package.json",
+    "size": 412,
+    "offset": 0,
+    "eof": true,
+    "binary": false,
+    "data": "{\n  \"name\": \"demo\",\n  \"dependencies\": { \"ejs\": \"3.1.6\" },\n  \"token\": \"<redacted>\"\n}\n"
+  },
+  "truncated": false,
+  "redactions": 1,
+  "budget": {
+    "requests_left": 299,
+    "bytes_left": 16776804
+  }
+}

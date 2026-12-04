@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "msg": "evidence_request",
+  "command_id": "cmd-0101",
+  "incident_id": "inc-4c4c4544-a3f9c2-1",
+  "query": {
+    "op": "fs_read",
+    "path": "/srv/app/package.json",
+    "offset": 0,
+    "len": 4096
+  }
+}

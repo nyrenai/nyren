@@ -1,0 +1,33 @@
+[package]
+name = "nyrend"
+description = "The nyren daemon: loads the sensor, enriches events, freezes and escalates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Build crates/nyren-ebpf (nightly + bpf-linker) and embed the object.
+bpf = []
+# The llama.cpp judge for --model.
+llama = ["nyren-detect/llama"]
+
+[dependencies]
+nyren-common = { path = "../nyren-common" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1"
+aya = "0.13.1"
+clap = { version = "4", features = ["derive", "env"] }
+contain = { path = "../contain" }
+libc = "0.2"
+humantime = "2"
+nyren-detect = { path = "../nyren-detect" }
+nyren-evidence = { path = "../nyren-evidence" }
+nyren-proto = { path = "../nyren-proto" }
+nyren-uplink = { path = "../nyren-uplink" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["macros", "rt", "net", "signal", "time"] }

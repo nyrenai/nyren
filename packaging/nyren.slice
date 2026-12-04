@@ -1,0 +1,6 @@
+[Unit]
+Description=nyren detector (a top-level slice so its weight counts against system.slice and user.slice)
+
+[Slice]
+CPUWeight=10000
+IOWeight=1000

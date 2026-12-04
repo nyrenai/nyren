@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-447",
+    "incident_id": "inc-4c4c4544-a3f9c2-9",
+    "ts": "2026-12-04T09:21:04.310Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "contained",
+    "data": {
+      "action": "fp_check",
+      "target": "pid 5420 (curl)",
+      "actor": "vm",
+      "fp_check": {
+        "verdict": "unclear",
+        "thawed": false,
+        "blocked": "refrozen",
+        "attempts": 0
+      }
+    }
+  }
+}

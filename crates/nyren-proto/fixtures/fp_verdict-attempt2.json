@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "msg": "fp_verdict",
+  "check_id": "fp-inc-4c4c4544-a3f9c2-7-0",
+  "incident_id": "inc-4c4c4544-a3f9c2-7",
+  "approved": true,
+  "verdict": "false_positive",
+  "confidence": 0.95,
+  "reasons": "A user timer written by the user's own transient unit; no network, no privilege change, the file is a plain backup timer.",
+  "model": "glm-5-4",
+  "ms": 2140
+}

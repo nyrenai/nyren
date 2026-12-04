@@ -1,0 +1,9 @@
+nyren
+Copyright 2026 Elia Hilse, Kyora Labs, Inc.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The kernel programs in crates/nyren-ebpf and the code they share with user
+space in crates/nyren-common are dual-licensed MIT OR GPL-2.0, because the
+Linux kernel requires a GPL-compatible licence for them. The texts are in
+LICENSES/MIT.txt and LICENSES/GPL-2.0.txt.

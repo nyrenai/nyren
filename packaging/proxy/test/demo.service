@@ -1,0 +1,7 @@
+[Unit]
+Description=proxy-queue test service
+[Service]
+ExecStartPre=/usr/bin/mkdir -p /var/lib/demo
+ExecStart=/usr/bin/python3 /opt/proxy/test/svc.py
+EnvironmentFile=-/opt/proxy/test/version
+Restart=no

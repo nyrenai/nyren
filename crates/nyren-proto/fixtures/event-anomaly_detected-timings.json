@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "msg": "event",
+  "vm_id": "4c4c4544004d3510804bc4c04f565931",
+  "event": {
+    "event_id": "evt-4c4c4544-a3f9c2-301",
+    "incident_id": "inc-4c4c4544-a3f9c2-3",
+    "ts": "2026-12-03T12:10:00.912Z",
+    "mode": "live",
+    "workload_id": "4c4c4544004d3510804bc4c04f565931",
+    "type": "anomaly_detected",
+    "data": {
+      "lane": "process",
+      "signal": "harness-svc -> sh",
+      "process": "sh",
+      "score": 0.99,
+      "detector": "model",
+      "reason": "harness-svc.service started a shell or interpreter; candidate rule service_spawned_shell (prior 0.60)",
+      "kind": "anomaly",
+      "target": { "pid": 5120, "comm": "sh", "unit": "harness-svc.service" },
+      "frozen": true,
+      "timings": {
+        "event_ns": 4521873310021,
+        "prefilter_us": 212,
+        "path": "model",
+        "hold_us": 240,
+        "judge_wait_us": 31,
+        "judge_us": 412530,
+        "freeze_us": 388,
+        "event_to_freeze_us": 413161
+      }
+    }
+  }
+}

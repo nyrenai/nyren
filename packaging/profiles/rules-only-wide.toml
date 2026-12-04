@@ -1,0 +1,19 @@
+# Rules only, wider coverage: no model is loaded, and every rule pack freezes on its own.
+# For hosts that only need a few basic things secured. Packs: persistence (cron, systemd and init
+# entries that stage a payload, per-user units and /etc/profile.d hooks written outside a login
+# session, authorized_keys added without provisioning), credential-access (shadow and ssh private
+# key reads by unexpected tools), download-exec (hidden binaries in /tmp, /var/tmp, /dev/shm; a
+# download piped into a shell; executing a file a downloader wrote), web-shell (host discovery from
+# a shell under a network service). Install with: sudo ./install.sh --profile rules-only-wide
+name = "rules-only-wide"
+about = "A plain server: nothing beyond the operating system and its own services is expected."
+# The operating system's own units, by exact name with a packaged unit file (built in).
+expect_core = true
+
+decision_mode = "rules-only"
+rule_packs = ["base", "persistence", "credential-access", "download-exec", "web-shell"]
+
+# Ubuntu's stock boot-time recovery check.
+[[expect]]
+unit = "friendly-recovery.service"
+note = "stock Ubuntu boot service"

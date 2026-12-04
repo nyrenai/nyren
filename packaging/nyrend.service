@@ -1,0 +1,23 @@
+[Unit]
+Description=nyren kernel sensor daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/nyren/nyrend.env
+EnvironmentFile=-/etc/nyren/licence.env
+ExecStart=/usr/local/bin/nyrend $NYREND_ARGS
+Restart=always
+RestartSec=2
+# The model verdict must not stretch under load; the detector is the last thing the OOM killer takes.
+# No real-time scheduling: a model thread at RT priority could starve the host.
+Slice=nyren.slice
+CPUWeight=10000
+Nice=-10
+IOWeight=1000
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

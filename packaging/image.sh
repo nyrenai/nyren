@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build an Ubuntu 24.04 amd64 cloud image with nyrend baked in, from the stock Ubuntu cloud image.
+# Run on an x86_64 Ubuntu 24.04 host with sudo. Output: dist/image/ (qcow2, SHA256SUMS, latest.json).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+git_sha=${GIT_SHA:-$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)}
+base_url=${BASE_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}
+model_url=${MODEL_URL:-https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf}
+license_url=https://www.apache.org/licenses/LICENSE-2.0.txt
+lsm=lockdown,capability,landlock,yama,apparmor,bpf
+name=nyren-ubuntu-24.04-amd64
+
+if ! command -v virt-customize >/dev/null || ! command -v qemu-img >/dev/null; then
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libguestfs-tools qemu-utils
+fi
+
+NYREN_LLAMA=${NYREN_LLAMA:-1} "$root/packaging/build.sh"
+
+cache=$root/dist/cache
+out=$root/dist/image
+stage=$root/dist/image-stage
+mkdir -p "$cache" "$out"
+rm -rf "$stage" && mkdir -p "$stage"
+
+[ -s "$cache/base.img" ] || { curl -fsSL -o "$cache/base.img.part" "$base_url"; mv "$cache/base.img.part" "$cache/base.img"; }
+[ -s "$cache/model.gguf" ] || { curl -fsSL -o "$cache/model.gguf.part" "$model_url"; mv "$cache/model.gguf.part" "$cache/model.gguf"; }
+[ -s "$cache/LICENSE-2.0.txt" ] || curl -fsSL -o "$cache/LICENSE-2.0.txt" "$license_url"
+
+cp -r "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/profiles" "$stage/"
+cp "$cache/model.gguf" "$stage/model.gguf"
+{
+  echo "Granite 4.0 350M (Q4_K_M GGUF) by IBM, licensed under the Apache License 2.0 (LICENSE.granite)."
+  echo "Source: $model_url"
+} > "$stage/NOTICE.granite"
+cp "$cache/LICENSE-2.0.txt" "$stage/LICENSE.granite"
+echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=$lsm\"" > "$stage/99-nyren-lsm.cfg"
+
+work=$out/$name.qcow2
+rm -f "$work"
+qemu-img convert -O qcow2 "$cache/base.img" "$work"
+qemu-img resize "$work" 4G
+
+# Ubuntu ships /boot/vmlinuz-* root-only; libguestfs needs to read it for its appliance.
+sudo LIBGUESTFS_BACKEND=direct virt-customize -a "$work" --no-network \
+  --copy-in "$stage:/tmp" \
+  --run-command 'growpart /dev/sda 1 && resize2fs /dev/sda1' \
+  --run-command 'NYREN_NO_START=1 /tmp/image-stage/install.sh /tmp/image-stage/model.gguf' \
+  --run-command 'install -m 0644 /tmp/image-stage/LICENSE.granite /tmp/image-stage/NOTICE.granite /var/lib/nyren/' \
+  --run-command 'install -m 0644 /tmp/image-stage/99-nyren-lsm.cfg /etc/default/grub.d/99-nyren-lsm.cfg && update-grub' \
+  --run-command 'rm -rf /tmp/image-stage' \
+  --run-command 'truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id' \
+  --no-logfile
+sudo chown "$(id -u):$(id -g)" "$work"
+
+qemu-img convert -c -O qcow2 "$work" "$work.tmp" && mv "$work.tmp" "$work"
+
+cd "$out"
+sha256sum "$name.qcow2" > SHA256SUMS
+cat > latest.json <<EOF
+{
+  "file": "$name.qcow2",
+  "sha256": "$(cut -d' ' -f1 SHA256SUMS)",
+  "size": $(stat -c %s "$name.qcow2"),
+  "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "git_sha": "$git_sha",
+  "base_image": "$base_url",
+  "base_sha256": "$(sha256sum "$cache/base.img" | cut -d' ' -f1)"
+}
+EOF
+cat SHA256SUMS latest.json

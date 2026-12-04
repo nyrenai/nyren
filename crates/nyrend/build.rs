@@ -1,0 +1,42 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    if env::var_os("CARGO_FEATURE_BPF").is_none() {
+        return;
+    }
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ebpf = manifest.join("../nyren-ebpf");
+    let common = manifest.join("../nyren-common");
+    for path in [
+        ebpf.join("src"),
+        ebpf.join("Cargo.toml"),
+        common.join("src"),
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_dir = out.join("ebpf-target");
+    let status = Command::new("rustup")
+        .args(["run", "nightly", "cargo", "build", "--release"])
+        .args(["--target", "bpfel-unknown-none", "-Z", "build-std=core"])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .current_dir(&ebpf)
+        .env_remove("RUSTC")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            "-Cdebuginfo=2\x1f-Clink-arg=--btf",
+        )
+        .status()
+        .expect("run cargo for nyren-ebpf");
+    assert!(status.success(), "building nyren-ebpf failed");
+    std::fs::copy(
+        target_dir.join("bpfel-unknown-none/release/nyren-ebpf"),
+        out.join("nyren-ebpf"),
+    )
+    .expect("copy nyren-ebpf object");
+}

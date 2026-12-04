@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "msg": "evidence_request",
+  "command_id": "cmd-0103",
+  "incident_id": "inc-4c4c4544-a3f9c2-1",
+  "query": {
+    "op": "trace_query",
+    "pid": 4242,
+    "kind": "open",
+    "since": "2026-12-04T10:00:00Z",
+    "path_prefix": "/etc/",
+    "cursor": 0,
+    "limit": 50
+  }
+}

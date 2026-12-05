@@ -46,6 +46,12 @@ fi
 # A running nyrend freezes whoever writes its files and, with --enforce, refuses the stop signal,
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
 switch=
+part=
+cleanup() {
+  [ -z "$part" ] || rm -f "$part"
+  [ -z "$switch" ] || rm -f /run/nyren/disable-enforce
+}
+trap cleanup EXIT
 if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
   install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
 fi
@@ -60,6 +66,8 @@ install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 
 [ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
 installed=$(sed -n 's/^NYREN_MODEL=//p' /etc/nyren/nyrend.env | tail -n 1)
+installed=${installed#[\"\']}
+installed=${installed%[\"\']}
 if [ -z "$model" ] && { [ -z "$installed" ] || [ ! -s "$installed" ]; }; then
   model=$default_model
   model_sha256=$default_model_sha256
@@ -67,30 +75,40 @@ fi
 if [ -n "$model" ]; then
   name=${model%%[?#]*}
   name=${name##*/}
-  case "$name" in ''|.*|*[!A-Za-z0-9._-]*) name=model.gguf ;; esac
+  name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' _)
+  case "$name" in ''|.*) name=model.gguf ;; esac
   dest=/var/lib/nyren/$name
+  part=$(mktemp /var/lib/nyren/.model.XXXXXX)
   case "$model" in
-    http://*|https://*) curl -fsSL -o "$dest.part" "$model" ;;
-    *) install -m 0644 "$model" "$dest.part" ;;
+    http://*|https://*) curl -fsSL -o "$part" "$model" ;;
+    *) cp "$model" "$part" ;;
   esac
-  if [ -n "$model_sha256" ] && ! echo "$model_sha256  $dest.part" | sha256sum -c --status; then
-    rm -f "$dest.part"
+  if [ -n "$model_sha256" ] && ! echo "$model_sha256  $part" | sha256sum -c --status; then
     echo "install.sh: $model does not match sha256 $model_sha256, model not installed" >&2
     exit 1
   fi
-  mv "$dest.part" "$dest"
+  if [ "$(head -c 4 "$part")" != GGUF ]; then
+    echo "install.sh: $model is not a GGUF file, model not installed" >&2
+    exit 1
+  fi
+  chmod 0644 "$part"
+  mv "$part" "$dest"
+  part=
   if grep -q '^NYREN_MODEL=' /etc/nyren/nyrend.env; then
     sed -i "s|^NYREN_MODEL=.*|NYREN_MODEL=$dest|" /etc/nyren/nyrend.env
   else
     echo "NYREN_MODEL=$dest" >> /etc/nyren/nyrend.env
   fi
-  case "$installed" in /var/lib/nyren/?*) [ "$installed" = "$dest" ] || rm -f "$installed" ;; esac
+  if [ "$(dirname "$installed")" = /var/lib/nyren ] && [ -f "$installed" ] && [ ! "$installed" -ef "$dest" ]; then
+    rm -f "$installed"
+  fi
 fi
 
 # Without an address, an existing file is left as it is.
 if [ -n "$control_plane" ]; then
   if grep -q "^NYREN_CONTROL_PLANE=" /etc/nyren/nyrend.env; then
-    sed -i "s|^NYREN_CONTROL_PLANE=.*|NYREN_CONTROL_PLANE=$control_plane|" /etc/nyren/nyrend.env
+    esc=$(printf '%s' "$control_plane" | sed 's/[\\|&]/\\&/g')
+    sed -i "s|^NYREN_CONTROL_PLANE=.*|NYREN_CONTROL_PLANE=$esc|" /etc/nyren/nyrend.env
   else
     echo "NYREN_CONTROL_PLANE=$control_plane" >> /etc/nyren/nyrend.env
   fi

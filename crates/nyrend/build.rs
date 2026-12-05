@@ -16,6 +16,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    println!("cargo:rerun-if-env-changed=NYREN_BPF_LINKER_VERSION");
     let toolchain = std::fs::read_to_string(&toolchain_file)
         .expect("read nyren-ebpf/rust-toolchain.toml")
         .lines()

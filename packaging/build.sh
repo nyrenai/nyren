@@ -29,12 +29,16 @@ rustup target add "$target"
 nightly=$(sed -n 's/^ *channel *= *"\([^"]*\)".*/\1/p' "$root/crates/nyren-ebpf/rust-toolchain.toml")
 rustup toolchain install "$nightly" --profile minimal --component rust-src
 bpf_linker=0.13.0
-if ! command -v bpf-linker >/dev/null; then
+# CI (and so every release) always builds with the pinned version; elsewhere an installed one is kept.
+if ! command -v bpf-linker >/dev/null || { [ -n "${CI:-}" ] && [ "$(bpf-linker --version | awk '{print $2}')" != "$bpf_linker" ]; }; then
   curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
     | zstd -d | tar -x -C "$CARGO_HOME/bin"
 elif [ "$(bpf-linker --version | awk '{print $2}')" != "$bpf_linker" ]; then
   echo "build.sh: using the installed $(bpf-linker --version); releases are built with bpf-linker $bpf_linker" >&2
 fi
+# nyrend's build script rebuilds the kernel programs when this changes.
+NYREN_BPF_LINKER_VERSION=$(bpf-linker --version)
+export NYREN_BPF_LINKER_VERSION
 
 cd "$root"
 cargo build --release -p nyrend --features "$features" --target "$target"

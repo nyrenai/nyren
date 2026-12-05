@@ -21,7 +21,11 @@ fn main() {
         .lines()
         .find_map(|l| {
             let (key, value) = l.split_once('=')?;
-            (key.trim() == "channel").then(|| value.trim().trim_matches('"').to_owned())
+            if key.trim() != "channel" {
+                return None;
+            }
+            let value = value.trim().strip_prefix('"')?;
+            Some(value[..value.find('"')?].to_owned())
         })
         .expect("channel in nyren-ebpf/rust-toolchain.toml");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());

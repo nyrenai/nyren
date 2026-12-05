@@ -24,14 +24,31 @@ if ! command -v musl-gcc >/dev/null || ! command -v cmake >/dev/null || ! comman
   sudo apt-get update -qq
   sudo apt-get install -y -qq build-essential musl-tools zstd cmake clang libclang-dev
 fi
-rustup target add "$target"
-rustup toolchain install nightly --profile minimal --component rust-src
-if ! command -v bpf-linker >/dev/null; then
-  curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-    | zstd -d | tar -x -C "$CARGO_HOME/bin"
-fi
-
 cd "$root"
+rustup target add "$target"
+# The kernel programs build with the nightly named in crates/nyren-ebpf/rust-toolchain.toml.
+nightly=$(sed -n "s/^ *channel *= *[\"']\([^\"']*\)[\"'].*/\1/p" "$root/crates/nyren-ebpf/rust-toolchain.toml")
+[ -n "$nightly" ] || { echo "build.sh: no channel in crates/nyren-ebpf/rust-toolchain.toml" >&2; exit 1; }
+rustup toolchain install "$nightly" --profile minimal --component rust-src
+bpf_linker=0.13.0
+bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+# CI (and so every release) always builds with the pinned version; elsewhere an installed one is kept.
+if ! command -v bpf-linker >/dev/null || { case "${CI:-}" in true|1) true ;; *) false ;; esac && [ "$(bpf-linker --version | awk '{print $2}')" != "$bpf_linker" ]; }; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL -o "$tmp/bpf-linker.tar.zst" "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+  echo "$bpf_linker_sha256  $tmp/bpf-linker.tar.zst" | sha256sum -c --quiet
+  zstd -dc "$tmp/bpf-linker.tar.zst" | tar -x -C "$tmp"
+  mkdir -p "$CARGO_HOME/bin"
+  install -m 0755 "$tmp/bpf-linker" "$CARGO_HOME/bin/bpf-linker"
+  rm -rf "$tmp"
+elif [ "$(bpf-linker --version | awk '{print $2}')" != "$bpf_linker" ]; then
+  echo "build.sh: using the installed $(bpf-linker --version); releases are built with bpf-linker $bpf_linker" >&2
+fi
+# nyrend's build script rebuilds the kernel programs when this changes.
+NYREN_BPF_LINKER_VERSION=$(bpf-linker --version)
+export NYREN_BPF_LINKER_VERSION
+
 cargo build --release -p nyrend --features "$features" --target "$target"
 
 mkdir -p dist

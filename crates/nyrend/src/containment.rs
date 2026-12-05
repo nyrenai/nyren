@@ -16,6 +16,9 @@ pub struct CrateContain {
     hook: Option<Sender<[String; 3]>>,
     /// The unit each held incident froze, for the hook on its verdict.
     units: HashMap<String, String>,
+    /// Where unit cgroups live, to tell a freezable system unit from a bare `.service`/`.scope`
+    /// name that is not one (e.g. a user manager under user.slice).
+    cgroup_root: PathBuf,
 }
 
 impl Default for CrateContain {
@@ -37,10 +40,13 @@ impl CrateContain {
             });
             tx
         });
+        let cfg = contain::Config::default();
+        let cgroup_root = cfg.cgroup_root.clone();
         CrateContain {
-            inner: contain::Contain::new(contain::Config::default()),
+            inner: contain::Contain::new(cfg),
             hook,
             units: HashMap::new(),
+            cgroup_root,
         }
     }
 
@@ -93,26 +99,29 @@ fn run_hook(path: &Path, args: &[String; 3]) {
 
 /// A unit under `system.slice` is frozen as a unit, its whole cgroup (so a fork or a sibling
 /// can't resume it and `stop_unit` works later): a `.service`, or a `.scope` such as a
-/// container's or `systemd-run --scope`'s. Anything else, e.g. a login session's scope, only by pid.
-pub(crate) fn unit_mode(unit: &str) -> bool {
-    unit.ends_with(".service")
-        || (unit.ends_with(".scope")
-            && !unit.contains('/')
-            && Path::new("/sys/fs/cgroup/system.slice").join(unit).is_dir())
+/// container's or `systemd-run --scope`'s. Anything else — a login session's scope, or a unit
+/// that lives outside `system.slice` such as a user manager (`user@<uid>.service`) and its
+/// workloads — is frozen only by pid. The name alone is not enough: both `.service` and
+/// `.scope` must have a cgroup directly under `system.slice`, where `cgroup.freeze` is written.
+pub(crate) fn unit_mode(cgroup_root: &Path, unit: &str) -> bool {
+    (unit.ends_with(".service") || unit.ends_with(".scope"))
+        && !unit.contains('/')
+        && cgroup_root.join("system.slice").join(unit).is_dir()
 }
 
-fn target(t: &Target) -> contain::Target {
+fn target(cgroup_root: &Path, t: &Target) -> contain::Target {
     contain::Target {
         pid: t.pid,
         comm: t.comm.clone(),
-        unit: t.unit.clone().filter(|u| unit_mode(u)),
+        // The daemon supplies the resolved freeze unit here.
+        unit: t.unit.clone().filter(|u| unit_mode(cgroup_root, u)),
         start: t.start,
     }
 }
 
 impl Containment for CrateContain {
     fn freeze(&mut self, incident_id: &str, t: &Target) -> Result<String, String> {
-        let t = target(t);
+        let t = target(&self.cgroup_root, t);
         let res = self.inner.freeze(incident_id, &t).map_err(|e| e.0);
         if res.is_ok()
             && let Some(unit) = t.unit
@@ -134,7 +143,7 @@ impl Containment for CrateContain {
             Verdict::Kill => (contain::Verdict::Kill, "kill"),
             Verdict::StopUnit => (contain::Verdict::StopUnit, "stop_unit"),
         };
-        let t = t.map(target);
+        let t = t.map(|t| target(&self.cgroup_root, t));
         let res = self
             .inner
             .act(incident_id, verdict, t.as_ref())
@@ -154,6 +163,31 @@ impl Containment for CrateContain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unit (whole-cgroup) mode only when the unit has a cgroup directly under system.slice;
+    /// a user manager, a login session scope, or any name without one falls back to pid-only.
+    #[test]
+    fn unit_mode_only_for_a_system_slice_cgroup() {
+        let root = std::env::temp_dir().join(format!(
+            "nyrend-unitmode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sys = root.join("system.slice");
+        std::fs::create_dir_all(sys.join("foo.service")).unwrap();
+        std::fs::create_dir_all(sys.join("bar.scope")).unwrap();
+        assert!(unit_mode(&root, "foo.service"));
+        assert!(unit_mode(&root, "bar.scope"));
+        // No cgroup under system.slice: user manager, login session, unknown name, or a path.
+        assert!(!unit_mode(&root, "user@1000.service"));
+        assert!(!unit_mode(&root, "session-3.scope"));
+        assert!(!unit_mode(&root, "nope.service"));
+        assert!(!unit_mode(&root, "a/b.service"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn hook_must_be_root_owned_and_private() {
@@ -208,6 +242,7 @@ mod tests {
                 cmdline: String::new(),
                 ancestry: Vec::new(),
                 unit: None,
+                system_unit: None,
                 start: None,
             },
             kind: nyren_detect::EventKind::Exit,

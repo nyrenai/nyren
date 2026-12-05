@@ -79,12 +79,14 @@ pub fn candidate_from_labelled(l: &Labelled) -> Candidate {
             pid: e.proc.pid,
             comm: e.proc.comm.clone(),
             unit: e.proc.unit.clone(),
+            system_unit: e.proc.system_unit.clone(),
             start: e.proc.start,
         })
         .unwrap_or_else(|| Target {
             pid: 0,
             comm: String::new(),
             unit: None,
+            system_unit: None,
             start: None,
         });
     let (signal, reason) = split_flag(&l.flag);

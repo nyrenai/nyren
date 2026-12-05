@@ -230,7 +230,11 @@ pub const CORE_UNITS: &[&str] = &[
 ];
 
 /// A built-in core unit name: one of [`CORE_UNITS`], `user@<uid>.service`,
-/// `getty@tty<n>.service` / `getty@ttyS<n>.service` or `serial-getty@ttyS<n>.service`.
+/// `getty@tty<n>.service` / `getty@ttyS<n>.service` or `serial-getty@ttyS<n>.service`. This is
+/// consulted only on the TRUST unit (nyrend resolves each pid's `system_unit`, which yields a
+/// unit only directly under `system.slice/`), never on the display label, so a user session's
+/// `user@<uid>.service` is never trusted and this name applies only to a genuine
+/// `/system.slice/user@<uid>.service` (which does not occur in practice).
 pub fn core_name(unit: &str) -> bool {
     if CORE_UNITS.contains(&unit) {
         return true;

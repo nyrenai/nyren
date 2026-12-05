@@ -778,6 +778,7 @@ pub fn trace_events(answer: &Value) -> Vec<Event> {
                     cmdline: String::new(),
                     ancestry: Vec::new(),
                     unit: e["unit"].as_str().map(str::to_owned),
+                    system_unit: None,
                     start: None,
                 },
                 kind: serde_json::from_value(e["event"].clone()).ok()?,
@@ -820,10 +821,19 @@ pub fn context(
         "profile_expects": {
             "persistence_paths": profile.expect_persistence,
             "egress": profile.expect_egress,
+            // Match the admin's expectations against the TRUST unit, not the display label, so a
+            // user/container unit named like an expected host service cannot pull that service's
+            // expectation into the FP-check context.
             "units": profile
                 .expect
                 .iter()
-                .filter(|e| c.target.unit.as_deref().is_some_and(|u| crate::profile::matches(&e.unit, u)))
+                .filter(|e| {
+                    c.target
+                        .system_unit
+                        .as_deref()
+                        .and_then(nyren_common::system_unit_name)
+                        .is_some_and(|u| crate::profile::matches(&e.unit, u))
+                })
                 .map(|e| json!({"unit": e.unit, "processes": e.processes, "note": e.note}))
                 .collect::<Vec<_>>(),
         },
@@ -880,6 +890,7 @@ mod tests {
             cmdline: "sh -c x".into(),
             ancestry: vec![(1, "systemd".into())],
             unit: Some("run-r1.service".into()),
+            system_unit: None,
             start: None,
         }
     }
@@ -906,6 +917,7 @@ mod tests {
                 pid: 42,
                 comm: "sh".into(),
                 unit: Some("run-r1.service".into()),
+                system_unit: None,
                 start: None,
             },
             window: Window {

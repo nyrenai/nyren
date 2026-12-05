@@ -39,6 +39,9 @@ pub struct Target {
     pub comm: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// [`ProcInfo::system_unit`] of the event that flagged it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_unit: Option<String>,
     /// [`ProcInfo::start`] of the event that flagged it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<u64>,
@@ -186,6 +189,7 @@ impl Prefilter {
             pid: ev.proc.pid,
             comm: ev.proc.comm.clone(),
             unit: ev.proc.unit.clone(),
+            system_unit: ev.proc.system_unit.clone(),
             start: ev.proc.start,
         };
         let mut hits = hits.into_iter();
@@ -901,6 +905,7 @@ mod tests {
                 cmdline: "worker".into(),
                 ancestry: vec![(40, "app".into()), (1, "systemd".into())],
                 unit: Some("app.service".into()),
+                system_unit: None,
                 start: None,
             },
             kind,

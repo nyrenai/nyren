@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 humantime = "2"
 libc = "0.2"
+nyren-common = { path = "../nyren-common" }
 nyren-detect = { path = "../nyren-detect" }
 nyren-proto = { path = "../nyren-proto" }
 regex = "1"

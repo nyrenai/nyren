@@ -149,6 +149,7 @@ mod tests {
             cmdline: "bash".into(),
             ancestry: vec![(1, "systemd".into())],
             unit: Some("session-1.scope".into()),
+            system_unit: None,
             start: None,
         };
         let events = vec![

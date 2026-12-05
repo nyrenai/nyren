@@ -69,7 +69,8 @@ pub struct Pipeline {
     counters: Arc<Counters>,
     max_score: f64,
     bpf_seen: HashMap<u32, u64>,
-    /// Per pid: its systemd unit. Cleared every tick, as pids are reused.
+    /// Per pid: its system.slice unit for the trust checks (core/expected), resolved from the
+    /// cgroup path, not the process label. Cleared every tick, as pids are reused.
     unit_cache: HashMap<u32, Option<String>>,
     /// Per unit: its FragmentPath. Cleared every tick.
     fragment_cache: HashMap<String, Option<String>>,
@@ -159,37 +160,56 @@ fn protected(pid: u32) -> bool {
     false
 }
 
-fn target_of(c: &Candidate) -> Target {
+fn target_of(cgroup_root: &Path, c: &Candidate) -> Target {
     let comm = Some(c.target.comm.clone())
         .filter(|c| !c.is_empty())
         .or_else(|| live(c.target.pid, "").and_then(|t| t.comm));
     Target {
         pid: Some(c.target.pid as i32),
         comm,
-        unit: c.target.unit.clone(),
+        // The containment target is the recorded unit's name ONLY when it is a genuine /system.slice/
+        // unit: `unit_mode` validates a name against /system.slice/ alone, so a nyren.slice /
+        // init.scope / custom-slice / container unit (system_unit_name == None) must fall through to
+        // a pid-only hold — otherwise its bare name could collide with a real system.slice unit and
+        // freeze that one via the pid-less exited-target path. `contain` re-checks live membership.
+        unit: c
+            .target
+            .system_unit
+            .as_deref()
+            .and_then(nyren_common::system_unit_name)
+            .filter(|u| unit_mode(cgroup_root, u))
+            .map(str::to_owned),
         start: c.target.start,
     }
 }
 
-/// What is left to contain when the candidate exited: its `.service` unit, else its parent.
-fn rest_of_tree(c: &Candidate) -> (Target, String) {
-    if let Some(unit) = c.target.unit.clone().filter(|u| unit_mode(u)) {
+/// What is left to contain when the candidate exited: its system unit, else its parent.
+fn rest_of_tree(cgroup_root: &Path, c: &Candidate) -> (Target, String) {
+    if let Some(unit) = c
+        .target
+        .system_unit
+        .as_deref()
+        .and_then(nyren_common::system_unit_name)
+        .filter(|u| unit_mode(cgroup_root, u))
+    {
         let what = format!("unit {unit}");
         return (
             Target {
-                unit: Some(unit),
+                unit: Some(unit.to_owned()),
                 ..Target::default()
             },
             what,
         );
     }
+    // The nearest ancestor that is a real process, not PID 1 / kernel: freezing systemd (pid 1)
+    // is never the containment, and `contain` would refuse it, opening a spurious incident.
     let parent = c
         .window
         .events
         .iter()
         .rev()
         .find(|e| e.proc.pid == c.target.pid)
-        .and_then(|e| e.proc.ancestry.first().cloned());
+        .and_then(|e| e.proc.ancestry.iter().find(|(pid, _)| *pid > 1).cloned());
     match parent {
         Some((pid, comm)) => match live(pid, &comm) {
             Some(t) => {
@@ -305,7 +325,8 @@ enum Held {
 
 impl Incident {
     fn new(id: &str, target: &Target, frozen: bool, cgroup_root: &Path) -> Self {
-        let unit = target.unit.as_deref().filter(|u| unit_mode(u));
+        // The containment target carries the resolved freeze unit.
+        let unit = target.unit.as_deref().filter(|u| unit_mode(cgroup_root, u));
         let held = match (frozen, unit, target.pid) {
             (false, ..) => Held::Nothing,
             (true, Some(u), _) => {
@@ -685,11 +706,14 @@ impl Pipeline {
             custom_rule.as_ref(),
             guard,
             &self.opts.profile,
+            // Recorded system units survive process exit. Cache live lookups for missing hints.
             |pid, hint| {
-                self.unit_cache
-                    .entry(pid)
-                    .or_insert_with(|| hint.map(str::to_owned).or_else(|| unit(pid)))
-                    .clone()
+                hint.map(str::to_owned).or_else(|| {
+                    self.unit_cache
+                        .entry(pid)
+                        .or_insert_with(|| unit(pid))
+                        .clone()
+                })
             },
             |u| {
                 self.fragment_cache
@@ -781,7 +805,12 @@ impl Pipeline {
             .then(|| custom_rule.clone())
             .flatten();
         tokio::spawn(async move {
-            let (inc, frozen, actions) = out.contain(&c).await;
+            let (target, what) = if alive(c.target.pid) {
+                (target_of(&out.cgroup_root, &c), describe(&c))
+            } else {
+                rest_of_tree(&out.cgroup_root, &c)
+            };
+            let (inc, frozen, actions) = out.contain_target(&c, target.clone(), what).await;
             let timings = out.timings(c.target.pid, "guard", Some(&c.rule));
             out.anomaly(
                 &c,
@@ -818,7 +847,7 @@ impl Pipeline {
                     },
                 );
             }
-            out.open(&c.window.root, &inc, &target_of(&c), frozen);
+            out.open(&c.window.root, &inc, &target, frozen);
             match q {
                 Some(q) => q.push({
                     out.stamp(c.target.pid, |t| t.queued = Some(mono_ns()));
@@ -838,19 +867,27 @@ impl Pipeline {
         });
     }
 
-    /// The units of the process and its ancestors.
+    /// System units for the core-unit check, preferring the process's recorded system unit. The
+    /// recorded value is top-slice-qualified, so the bare `system.slice/` name is recovered for the
+    /// name-based core check; a non-`system.slice` recorded unit yields no trust name (only a live
+    /// `/proc` read of an ancestor, itself a bare `system.slice` name, can).
     fn units_of(&mut self, p: &ProcInfo) -> Vec<String> {
-        let pids: Vec<(u32, Option<String>)> = std::iter::once((p.pid, p.unit.clone()))
-            .chain(p.ancestry.iter().map(|(pid, _)| (*pid, None)))
-            .collect();
-        pids.into_iter()
-            .filter_map(|(pid, hint)| {
+        std::iter::once((
+            p.pid,
+            p.system_unit
+                .as_deref()
+                .and_then(nyren_common::system_unit_name),
+        ))
+        .chain(p.ancestry.iter().map(|(pid, _)| (*pid, None)))
+        .filter_map(|(pid, hint)| {
+            hint.map(str::to_owned).or_else(|| {
                 self.unit_cache
                     .entry(pid)
-                    .or_insert_with(|| hint.or_else(|| unit(pid)))
+                    .or_insert_with(|| unit(pid))
                     .clone()
             })
-            .collect()
+        })
+        .collect()
     }
 
     /// Reported upward in every heartbeat.
@@ -964,7 +1001,12 @@ impl Out {
         let inc = self.next(true).1.unwrap_or_default();
         let timings = self.timings(pid, "model", None);
         self.anomaly(c, &inc, false, &[verdict], "model", (timings, None));
-        self.open(&c.window.root, &inc, &target_of(c), false);
+        self.open(
+            &c.window.root,
+            &inc,
+            &target_of(&self.cgroup_root, c),
+            false,
+        );
         if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root) {
             i.advisory = true;
         }
@@ -1126,28 +1168,17 @@ impl Out {
         trees.insert(root.to_owned(), Tree::Freezing(waiting));
     }
 
-    /// The candidate exited and its unit no longer exists: nothing left to contain, so no
-    /// incident is opened (it would only fail to freeze). True when it was dropped.
+    /// Drops an exited candidate when neither its recorded system unit nor its parent remains.
     fn gone(&self, c: &Candidate) -> bool {
-        let Some(unit) = c.target.unit.as_deref().filter(|u| u.ends_with(".service")) else {
-            if alive(c.target.pid) {
-                return false;
-            }
-            let (rest, what) = rest_of_tree(c);
-            if rest != Target::default() {
-                return false;
-            }
-            eprintln!(
-                "nyrend: rule={} pid {} exited and the rest of its tree is {what}: dropped",
-                c.rule, c.target.pid
-            );
-            return true;
-        };
-        if alive(c.target.pid) || self.cgroup_root.join("system.slice").join(unit).exists() {
+        if alive(c.target.pid) {
+            return false;
+        }
+        let (rest, what) = rest_of_tree(&self.cgroup_root, c);
+        if rest != Target::default() {
             return false;
         }
         eprintln!(
-            "nyrend: rule={} pid {} exited and unit {unit} is gone: nothing to contain, dropped",
+            "nyrend: rule={} pid {} exited and the rest of its tree is {what}: dropped",
             c.rule, c.target.pid
         );
         true
@@ -1277,10 +1308,6 @@ impl Out {
     }
 
     /// Freezes the target (unless dry-run); returns the incident, whether it froze, the action.
-    async fn contain(&self, c: &Candidate) -> (String, bool, Vec<Action>) {
-        self.contain_target(c, target_of(c), describe(c)).await
-    }
-
     async fn contain_target(
         &self,
         c: &Candidate,
@@ -1475,7 +1502,9 @@ fn opened(c: &Candidate, inc: &str) -> Opened {
         id: inc.to_owned(),
         target_pid: c.target.pid,
         target_uid: target.map(|p| p.uid),
-        unit: c.target.unit.clone(),
+        // Scope evidence by the genuine system unit, not the display label, so a user/container
+        // unit named like the host service does not sweep that service's events in.
+        unit: c.target.system_unit.clone(),
         pids,
         ancestors: target
             .map(|p| p.ancestry.iter().map(|(pid, _)| *pid).collect())
@@ -1733,18 +1762,21 @@ fn start_judge(
                         out.core_not_frozen(&mut c, Some(verdict(None)));
                         pass(&c, "core system unit");
                     } else {
-                        let mut target = target_of(&c);
+                        let target;
                         let (inc, frozen, mut actions) = if alive(pid) {
-                            let r = rt.block_on(out.contain(&c));
+                            target = target_of(&out.cgroup_root, &c);
+                            let r =
+                                rt.block_on(out.contain_target(&c, target.clone(), describe(&c)));
                             // A unit is frozen as a cgroup, which holds the process now; a pid
-                            // freeze is a SIGSTOP of its own, so ours must not resume it.
-                            let unit_mode = c.target.unit.as_deref().is_some_and(unit_mode);
-                            out.unhold(pid, unit_mode, "malicious, contained");
+                            // freeze is a SIGSTOP of its own, so ours must not resume it. But if
+                            // containment was refused (a protected process), resume our pre-verdict
+                            // SIGSTOP rather than leave it stopped with nothing to thaw it.
+                            out.unhold(pid, target.unit.is_some() || !r.1, "malicious, contained");
                             r
                         } else {
                             out.unhold(pid, false, "exited before the verdict");
                             let what;
-                            (target, what) = rest_of_tree(&c);
+                            (target, what) = rest_of_tree(&out.cgroup_root, &c);
                             c.reason = format!(
                                 "{}; pid {pid} exited before the verdict, contained {what} instead",
                                 c.reason
@@ -1985,11 +2017,25 @@ pub fn enrich(mut ev: Event) -> Event {
     if ev.proc.ancestry.is_empty() {
         ev.proc.ancestry = ancestry(ev.proc.ppid);
     }
+    // Only an event that was not already enriched (unit still None) needs resolving; the label
+    // and the trust unit are resolved together from ONE cgroup read, so a non-system process
+    // (legitimately `system_unit == None`) is not re-read on every event. A readable cgroup is
+    // authoritative: the LABEL falls back to the nearest ancestor's label only when /proc is gone
+    // (display parity), while the trust unit is the process's OWN cgroup only, never an ancestor's.
     if ev.proc.unit.is_none() {
-        // A child that has already exited runs in its nearest ancestor's unit.
-        ev.proc.unit = std::iter::once(ev.proc.pid)
-            .chain(ev.proc.ancestry.iter().map(|(pid, _)| *pid))
-            .find_map(unit);
+        match crate::enrich::proc_cgroup_path(ev.proc.pid) {
+            Some(path) => {
+                ev.proc.unit = nyren_common::label_unit(&path).map(str::to_owned);
+                ev.proc.system_unit = crate::enrich::host_unit_of(&path);
+            }
+            None => {
+                ev.proc.unit = ev
+                    .proc
+                    .ancestry
+                    .iter()
+                    .find_map(|(pid, _)| crate::enrich::proc_unit(*pid));
+            }
+        }
     }
     ev
 }
@@ -2105,11 +2151,8 @@ fn fragment(unit: &str) -> Option<String> {
 
 fn unit(pid: u32) -> Option<String> {
     let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    cg.lines()
-        .find_map(|l| l.strip_prefix("0::"))?
-        .rsplit('/')
-        .find(|s| s.ends_with(".service") || s.ends_with(".scope"))
-        .map(str::to_owned)
+    let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?;
+    nyren_common::system_unit(path).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -2193,6 +2236,7 @@ mod tests {
                 pid,
                 comm: "harness-sleep".into(),
                 unit: Some("harness-svc.service".into()),
+                system_unit: None,
                 start: None,
             },
             window: Window {
@@ -2285,6 +2329,7 @@ mod tests {
                     .map(|(i, c)| (600 - i as u32, (*c).to_owned()))
                     .collect(),
                 unit: Some(unit.into()),
+                system_unit: None,
                 start: None,
             },
             kind,
@@ -3472,15 +3517,80 @@ mod tests {
         out.open(tree, "inc-1", &unit_target(), true);
         fs::remove_dir_all(&dir).unwrap();
         let exited = u32::MAX / 2;
-        assert!(out.attach(&candidate(exited)));
-        assert!(out.enter(candidate(exited)).is_none());
+        let mut c = candidate(exited);
+        c.target.system_unit = Some("system.slice/harness-svc.service".into());
+        assert!(out.attach(&c));
+        assert!(out.enter(c.clone()).is_none());
         assert_eq!(related(&out), 2);
 
         out.trees.lock().unwrap().clear();
-        assert!(!out.attach(&candidate(exited)));
-        assert!(out.gone(&candidate(exited)));
+        assert!(!out.attach(&c));
+        assert!(out.gone(&c));
         fs::create_dir_all(&dir).unwrap();
-        assert!(!out.gone(&candidate(exited)));
+        assert!(!out.gone(&c));
+        let (target, _) = rest_of_tree(&root, &c);
+        assert_eq!(target.pid, None);
+        assert_eq!(target.unit.as_deref(), Some("harness-svc.service"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn user_unit_labels_do_not_target_same_named_host_units() {
+        let root = std::env::temp_dir().join(format!("nyrend-user-unit-{}", std::process::id()));
+        for unit in ["sshd.service", "nginx.service"] {
+            fs::create_dir_all(root.join("system.slice").join(unit)).unwrap();
+        }
+        let set_user_unit = |c: &mut Candidate, unit: &str| {
+            let path = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}");
+            c.target.unit = nyren_common::label_unit(&path).map(str::to_owned);
+            c.target.system_unit = crate::enrich::host_unit_of(&path);
+            assert_eq!(c.target.unit.as_deref(), Some(unit));
+            // Under user.slice the recorded host unit is None (the user controls that subtree),
+            // so no same-named host unit can be targeted.
+            assert_eq!(c.target.system_unit, None);
+        };
+
+        let pid = std::process::id();
+        let mut c = candidate(pid);
+        set_user_unit(&mut c, "sshd.service");
+        let target = target_of(&root, &c);
+        assert_eq!(target.pid, Some(pid as i32));
+        assert_eq!(target.unit, None);
+
+        let mut exited = candidate(u32::MAX / 2);
+        set_user_unit(&mut exited, "nginx.service");
+        assert_eq!(rest_of_tree(&root, &exited).0, Target::default());
+        assert!(out_at(&root).gone(&exited));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A recorded unit outside /system.slice/ (nyren.slice/nyrend.service, init.scope, a container
+    /// scope) never yields a unit freeze target: `unit_mode` keeps only a genuine system.slice
+    /// cgroup, so the bare name from the qualified value falls through to a pid-only hold. This is
+    /// what lets nyren.slice/nyrend.service group and scope distinctly without becoming a freeze
+    /// target of a same-named user unit (which records None and so is pid-only too).
+    #[test]
+    fn non_system_slice_recorded_unit_is_pid_only() {
+        let root = std::env::temp_dir().join(format!("nyrend-nonsys-{}", std::process::id()));
+        fs::create_dir_all(root.join("system.slice/sshd.service")).unwrap();
+        // A same-named system.slice cgroup exists: a non-system.slice recorded unit must NOT be
+        // able to freeze it by its bare name (the pid-less exited path has no live cross-check).
+        fs::create_dir_all(root.join("system.slice/worker.service")).unwrap();
+        let pid = std::process::id();
+        let mut c = candidate(pid);
+        // nyren.slice host unit: qualified value, no system.slice cgroup of its own → pid-only.
+        c.target.system_unit = Some("nyren.slice/nyrend.service".into());
+        assert_eq!(target_of(&root, &c).unit, None);
+        c.target.system_unit = Some("init.scope".into());
+        assert_eq!(target_of(&root, &c).unit, None);
+        // custom.slice/worker.service whose bare name collides with system.slice/worker.service:
+        // neither the live (target_of) nor the exited (rest_of_tree) path may target that unit.
+        c.target.system_unit = Some("custom.slice/worker.service".into());
+        assert_eq!(target_of(&root, &c).unit, None);
+        assert_eq!(rest_of_tree(&root, &c).0.unit, None);
+        // A genuine system.slice unit still targets its unit by the bare name.
+        c.target.system_unit = Some("system.slice/sshd.service".into());
+        assert_eq!(target_of(&root, &c).unit.as_deref(), Some("sshd.service"));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3504,7 +3614,7 @@ mod tests {
             .spawn()
             .unwrap();
         let c = with_parent(parent.id());
-        let (t, _) = rest_of_tree(&c);
+        let (t, _) = rest_of_tree(Path::new("/sys/fs/cgroup"), &c);
         assert_eq!(t.pid, Some(parent.id() as i32));
         assert_eq!(t.comm.as_deref(), Some("sleep"));
         assert_eq!(t.start, crate::enrich::proc_start(parent.id()));
@@ -3512,8 +3622,26 @@ mod tests {
         assert!(!out.gone(&c));
         let _ = parent.kill();
         let _ = parent.wait();
-        let (t, what) = rest_of_tree(&c);
+        let (t, what) = rest_of_tree(Path::new("/sys/fs/cgroup"), &c);
         assert_eq!(t, Target::default(), "{what}");
+        assert!(out.gone(&c));
+    }
+
+    /// An exited candidate whose nearest live ancestor is PID 1 (systemd) is dropped: containment
+    /// never aims at PID 1 (contain refuses it, opening a spurious incident).
+    #[test]
+    fn exited_candidate_under_pid1_is_dropped() {
+        let out = out();
+        let exited = u32::MAX / 2;
+        let mut c = candidate(exited);
+        c.target.unit = None;
+        c.target.system_unit = None;
+        let mut ev = event("session-1.scope", &[""], "sh", sh(&["sh"]));
+        ev.proc.pid = exited;
+        ev.proc.ancestry = vec![(1, "systemd".into())];
+        c.window.events.push(ev);
+        let (t, _) = rest_of_tree(Path::new("/sys/fs/cgroup"), &c);
+        assert_eq!(t, Target::default());
         assert!(out.gone(&c));
     }
 }

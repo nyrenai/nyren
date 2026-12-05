@@ -172,6 +172,7 @@ mod tests {
                     .map(|(i, c)| (400 - i as u32, (*c).to_owned()))
                     .collect(),
                 unit: Some(unit.into()),
+                system_unit: None,
                 start: None,
             },
             kind: EventKind::Exec {

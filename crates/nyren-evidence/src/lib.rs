@@ -70,7 +70,11 @@ pub struct Opened {
     pub id: String,
     pub target_pid: u32,
     pub target_uid: Option<u32>,
-    /// The target's systemd service, if any: its events belong to the incident.
+    /// The target's recorded host-managed unit (`host_unit`: the slice chain down to the outermost
+    /// unit, e.g. `system.slice/nginx.service`, `nyren.slice/nyrend.service`), not the display
+    /// label, if any: events with the same recorded unit belong to the incident. A user/container
+    /// unit named like a host service is `None` here (and a sibling delegated sub-slice has a
+    /// different chain), so it cannot scope evidence onto the host service.
     pub unit: Option<String>,
     /// Pids of the candidate window.
     pub pids: Vec<u32>,
@@ -121,13 +125,15 @@ struct Scope {
 }
 
 impl Scope {
-    /// The event is of the tree or the unit; its pid joins the tree.
+    /// The event is of the tree or the unit; its pid joins the tree. The unit match is on the
+    /// genuine system unit, not the display label, so a user/container process named like the
+    /// incident's host service is not swept into its evidence.
     fn take(&mut self, ev: &Event) -> bool {
         let p = &ev.proc;
         let hit = self.pids.contains(&p.pid)
             || self.pids.contains(&p.ppid)
             || p.ancestry.iter().any(|(a, _)| self.pids.contains(a))
-            || (self.unit.is_some() && p.unit == self.unit);
+            || (self.unit.is_some() && p.system_unit == self.unit);
         if hit && p.pid > 1 {
             self.pids.insert(p.pid);
         }

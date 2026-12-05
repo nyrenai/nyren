@@ -55,8 +55,8 @@ pub fn proc_info(proc_root: &Path, pid: u32) -> Value {
     let cgroup = fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
     let unit = cgroup
         .lines()
-        .flat_map(|l| l.rsplit('/'))
-        .find(|c| c.ends_with(".service") || c.ends_with(".scope"))
+        .find_map(|l| l.strip_prefix("0::"))
+        .and_then(nyren_common::label_unit)
         .map(str::to_owned);
     let maps: Vec<Value> = fs::read_to_string(dir.join("maps"))
         .unwrap_or_default()
@@ -157,7 +157,14 @@ fn exe_hash(exe: &Path) -> Option<String> {
 
 fn cgroup_frozen(cgroup: &str) -> Option<bool> {
     let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let f = fs::read_to_string(format!("/sys/fs/cgroup{}/cgroup.freeze", path.trim())).ok()?;
+    let dir = format!("/sys/fs/cgroup{}", path.trim());
+    // cgroup.events `frozen 1` reflects the EFFECTIVE freeze, including a freeze written on an
+    // ancestor cgroup; a child's own cgroup.freeze stays 0 in that case. Fall back to the
+    // cgroup.freeze knob if events is unavailable.
+    if let Ok(events) = fs::read_to_string(format!("{dir}/cgroup.events")) {
+        return Some(events.lines().any(|l| l.trim() == "frozen 1"));
+    }
+    let f = fs::read_to_string(format!("{dir}/cgroup.freeze")).ok()?;
     Some(f.trim() == "1")
 }
 

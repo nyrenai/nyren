@@ -30,9 +30,20 @@ pub struct ProcInfo {
     /// Parent first, at most [`ANCESTRY_MAX`] entries.
     #[serde(default)]
     pub ancestry: Vec<(u32, String)>,
-    /// The systemd unit (`nginx.service`, `session-3.scope`).
+    /// The DISPLAY/label unit (`nginx.service`, `session-3.scope`): what the model window, rule
+    /// matching, evidence and the console see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// The recorded host-managed unit (`nyren_common::host_unit`: the slice chain down to the
+    /// outermost unit, e.g. `system.slice/nginx.service`, `nyren.slice/nyrend.service`; `None` for a
+    /// user session or a unit-less path), recorded at enrich time so trust and the containment
+    /// target survive the process's exit. It keys incident grouping and evidence scope as-is;
+    /// `nyren_common::system_unit_name` recovers the bare name for name-based trust (core/expected)
+    /// and the containment target, which stay confined to genuine `system.slice/` units. Never
+    /// derived from the `unit` label string: a user/container unit named like a protected one
+    /// carries `None` here and is granted nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_unit: Option<String>,
     /// Start time, field 22 of `/proc/<pid>/stat`: identifies the process across pid reuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<u64>,

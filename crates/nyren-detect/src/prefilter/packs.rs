@@ -440,6 +440,7 @@ mod tests {
                 .zip(ancestry.iter().map(|c| c.to_string()))
                 .collect(),
             unit: Some(unit.into()),
+            system_unit: None,
             start: None,
         }
     }

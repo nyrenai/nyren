@@ -292,9 +292,10 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "contain"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
+ "nyren-common",
  "nyren-proto",
  "serde",
 ]
@@ -752,13 +753,14 @@ dependencies = [
 
 [[package]]
 name = "nyren-common"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "nyren-detect"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "llama-cpp-2",
+ "nyren-common",
  "serde",
  "serde_json",
  "toml",
@@ -766,10 +768,11 @@ dependencies = [
 
 [[package]]
 name = "nyren-evidence"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "humantime",
  "libc",
+ "nyren-common",
  "nyren-detect",
  "nyren-proto",
  "regex",
@@ -779,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "nyren-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -787,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "nyren-uplink"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-util",
  "httparse",
@@ -808,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "nyrend"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "aya",

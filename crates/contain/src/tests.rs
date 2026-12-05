@@ -499,6 +499,218 @@ fn delegated_sub_cgroups_dont_make_a_process_protected() {
 }
 
 #[test]
+fn cgroup_unit_resolves_the_outermost_unit() {
+    // The resolver containment and protection use: the OUTERMOST `.service`/`.scope` reached
+    // through the slice chain (a root-managed unit). A delegated sub-cgroup named like a unit is
+    // attributed to the real unit above it, never to itself; a user service resolves to its
+    // manager user@<uid>.service, never to an inner name; a container subtree resolves to None.
+    for (path, want) in [
+        (
+            "/system.slice/evil-miner.service",
+            Some("evil-miner.service"),
+        ),
+        ("/system.slice/nginx.service/php.sub", Some("nginx.service")),
+        // Delegated impostor: an inner name that looks like a protected unit does not win.
+        (
+            "/system.slice/evil.service/nyrend.service",
+            Some("evil.service"),
+        ),
+        (
+            "/system.slice/evil.service/sub/sshd.scope",
+            Some("evil.service"),
+        ),
+        // Ordinary login session and the user manager's delegated tree.
+        (
+            "/user.slice/user-1000.slice/session-3.scope",
+            Some("session-3.scope"),
+        ),
+        (
+            "/user.slice/user-1000.slice/user@1000.service/app.service",
+            Some("user@1000.service"),
+        ),
+        // A name under the user manager that looks like a protected unit gets no claim to it.
+        (
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/sshd.service",
+            Some("user@1000.service"),
+        ),
+        // Container runtimes: the scope is the unit; init.scope is a unit at the top.
+        (
+            "/system.slice/docker-7e00bca97ebe.scope/init",
+            Some("docker-7e00bca97ebe.scope"),
+        ),
+        ("/init.scope", Some("init.scope")),
+        // Off the slice chain there is no systemd unit: a cgroupfs-driver container or a build
+        // step cannot present an inner name as a host unit.
+        ("/docker/abc123/system.slice/sshd.service", None),
+        ("/system.slice/system.slice:docker:abc/nyrend.service", None),
+        ("/lxc.payload.web/system.slice/cron.service", None),
+        ("/system.slice/system-sshd.slice", None),
+        ("/", None),
+        ("", None),
+    ] {
+        assert_eq!(nyren_common::cgroup_unit(path), want, "{path}");
+    }
+}
+
+#[test]
+fn system_unit_is_only_a_genuine_system_slice_unit() {
+    // The TRUST predicate (core/expected in detection; membership for protection/freeze). Only a
+    // unit directly under /system.slice/ qualifies; a user session, a user manager's workload,
+    // nyren.slice, init.scope or a container → None, so a process there is never granted
+    // core/expected by name and a user/container unit named like a protected one gets nothing.
+    for (path, want) in [
+        (
+            "/system.slice/evil.service/nyrend.service",
+            Some("evil.service"),
+        ),
+        (
+            "/system.slice/system-sshd.slice/sshd@3.service",
+            Some("sshd@3.service"),
+        ),
+        (
+            "/system.slice/docker-7e00bca97ebe.scope/init",
+            Some("docker-7e00bca97ebe.scope"),
+        ),
+        // A user session and a user service named like a protected one get no system unit, so no
+        // trust (they still carry a display label via label_unit — see the label_unit test).
+        ("/user.slice/user-1000.slice/session-3.scope", None),
+        (
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/sshd.service",
+            None,
+        ),
+        // nyrend runs in nyren.slice; it is protected by comm+exe pin, not by a system label.
+        ("/nyren.slice/nyrend.service", None),
+        ("/init.scope", None),
+        // Container / build subtrees off the slice chain.
+        ("/docker/abc123/system.slice/sshd.service", None),
+        ("/system.slice/system.slice:docker:abc/nyrend.service", None),
+        ("/system.slice/system-sshd.slice", None),
+        ("/", None),
+        ("", None),
+    ] {
+        assert_eq!(nyren_common::system_unit(path), want, "{path}");
+    }
+}
+
+#[test]
+fn label_unit_keeps_the_innermost_leaf_off_system_slice() {
+    // The label the console, evidence, rule matching and the model window (judge.rs renders
+    // ` [{unit}]`) see. For non-system paths it is the innermost leaf, byte-identical to the
+    // pre-change (innermost-everywhere) label, so the detector's trained inputs do not shift;
+    // under /system.slice/ it is the outermost unit (closing the delegated-impostor case).
+    for (path, want) in [
+        // Parity: a login session, a user app, a container scope keep their leaf name.
+        (
+            "/user.slice/user-1000.slice/session-3.scope",
+            Some("session-3.scope"),
+        ),
+        (
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-foo.scope",
+            Some("app-foo.scope"),
+        ),
+        ("/docker/abc123/payload.scope", Some("payload.scope")),
+        // A user service named like a protected one is still SHOWN as-is (but see system_unit:
+        // it is granted no trust).
+        (
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/sshd.service",
+            Some("sshd.service"),
+        ),
+        // Under system.slice the label is the outermost unit, not the inner impostor.
+        (
+            "/system.slice/evil.service/nyrend.service",
+            Some("evil.service"),
+        ),
+        ("/system.slice/nginx.service", Some("nginx.service")),
+        ("/init.scope", Some("init.scope")),
+        ("/nyren.slice/nyrend.service", Some("nyrend.service")),
+        ("/docker/abc123", None),
+        ("/", None),
+    ] {
+        assert_eq!(nyren_common::label_unit(path), want, "{path}");
+    }
+}
+
+#[test]
+fn a_user_or_container_cannot_forge_a_protected_unit() {
+    // Only root creates slices and the units directly under them, so a user-session or container
+    // process named like a protected unit resolves (cgroup_unit) to its manager or to None, never
+    // to the protected name, and is freezable pid-only rather than mistaken for the host service.
+    for cgroup in [
+        // User transient service named sshd.service -> resolves to user@1000.service.
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/sshd.service\n",
+        // cgroupfs-driver container naming an inner nyrend.service -> off the slice chain, None.
+        "0::/docker/5e9/nyrend.service\n",
+    ] {
+        let mut fx = Fx::new();
+        fx.proc(500, "sh", Some(cgroup));
+        assert!(fx.freeze("i1", pid_t(500, "sh")).is_ok(), "{cgroup}");
+    }
+}
+
+#[test]
+fn delegated_impostor_unit_is_freezable() {
+    // A process in a sub-cgroup named like a protected unit, inside another service's delegated
+    // tree, belongs to the real outer unit: it is NOT protected, and the outer unit freezes
+    // normally.
+    let demo = "demo-target.service";
+    for sub in ["nyrend.service", "sshd.scope"] {
+        let cgroup = format!("0::/system.slice/{demo}/{sub}\n");
+        let mut fx = Fx::new();
+        fx.unit(demo, "0");
+        fx.proc(500, "sh", Some(&cgroup));
+        fx.proc(501, "sh", Some(&cgroup));
+        let r = fx.freeze("i1", pid_t(500, "sh"));
+        assert!(r.is_ok(), "{sub}: {r:?}");
+        let r = fx.freeze("i2", both_t(501, "sh", demo));
+        assert!(r.is_ok(), "{sub}: {r:?}");
+        assert_eq!(fx.knob(demo), "1");
+    }
+}
+
+#[test]
+fn user_manager_subtree_is_not_protected() {
+    // A user session is where intrusions run: a process under the user manager, including one
+    // in a sub-cgroup named like a protected unit, is not protected and is frozen pid-only.
+    for sub in [
+        "app.slice/code.scope",
+        "app.slice/sshd.service",
+        "libpod-abc.scope",
+    ] {
+        let cgroup = format!("0::/user.slice/user-1000.slice/user@1000.service/{sub}\n");
+        let mut fx = Fx::new();
+        fx.proc(500, "sh", Some(&cgroup));
+        let r = fx.freeze("i1", pid_t(500, "sh"));
+        assert!(r.is_ok(), "{sub}: {r:?}");
+    }
+}
+
+#[test]
+fn never_freezes_its_own_unit() {
+    // nyrend must never freeze the unit it runs in, whatever that unit is named (incident
+    // ca5f95-1). Here its own unit is a non-core name, so only the self-guard can refuse it.
+    // A unit (cgroup) freeze is the only path that could pause nyrend, so the guard is on unit
+    // targets; a pid-only target is a per-process SIGSTOP that cannot reach the daemon.
+    let own = "nyrend-host.service";
+    let mut fx = Fx::new();
+    fx.proc(SELF, "nyrend", Some(&format!("0::/system.slice/{own}\n")));
+    fx.unit(own, "0");
+    let r = fx.refused(|fx| fx.freeze("i1", unit_t(own)));
+    assert!(r.contains("own unit"), "{r:?}");
+    assert_eq!(fx.knob(own), "0");
+    // Same when the target also names a pid: the unit freeze is still refused.
+    fx.proc(500, "sh", Some(&format!("0::/system.slice/{own}\n")));
+    let r = fx.refused(|fx| fx.freeze("i2", both_t(500, "sh", own)));
+    assert!(r.contains("own unit"), "{r:?}");
+    assert_eq!(fx.knob(own), "0");
+    // A different unit is unaffected.
+    let demo = "demo-target.service";
+    fx.unit(demo, "0");
+    fx.proc(600, "sh", Some(&format!("0::/system.slice/{demo}\n")));
+    assert!(fx.freeze("i3", both_t(600, "sh", demo)).is_ok());
+    assert_eq!(fx.knob(demo), "1");
+}
+
+#[test]
 fn pid_only_mode_is_protected_by_cgroup() {
     let mut fx = Fx::new();
     // ascii-agent runs `sh -c` loops: only their cgroup says they're protected, as long as the
@@ -1646,6 +1858,29 @@ fn stop_unit_on_a_held_pid_derives_the_unit_from_its_cgroup() {
             assert!(fx.act(Verdict::Kill, "i1", None).is_ok());
         }
     }
+}
+
+#[test]
+fn stop_unit_never_targets_nyrends_own_unit() {
+    // A pid-only hold of a process that shares nyrend's own (non-core) unit must not let a later
+    // stop_unit cgroup.kill the whole unit, which would take nyrend with it (ca5f95-1). The
+    // core-unit check does not cover a custom, non-core unit, so the self-unit guard must.
+    let own = "nyrend-host.service";
+    let mut fx = Fx::new();
+    fx.proc(SELF, "nyrend", Some(&format!("0::/system.slice/{own}\n")));
+    fx.unit(own, "0");
+    fx.proc(500, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    // By the time the verdict arrives, /proc shows the pid shares nyrend's unit.
+    fs::write(
+        fx.root.join("proc/500/cgroup"),
+        format!("0::/system.slice/{own}\n"),
+    )
+    .unwrap();
+    let r = fx.refused(|fx| fx.act(Verdict::StopUnit, "i1", None));
+    assert!(r.contains("own unit"), "{r:?}");
+    assert_eq!(fx.argv(), None);
+    assert_eq!(fx.knob(own), "0");
 }
 
 #[test]

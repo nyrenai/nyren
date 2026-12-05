@@ -459,6 +459,11 @@ impl<P: Pidfds> Contain<P> {
         check_target(t, &self.cfg)?;
         if let Some(unit) = &t.unit {
             check_core_unit(&self.cfg, unit)?;
+            // nyrend must never freeze the unit it runs in: a unit (cgroup) freeze would pause
+            // the daemon itself (incident ca5f95-1). Independent of the core-service heuristic,
+            // which the self-unit also satisfies. A pid-only target is a per-process SIGSTOP
+            // that can't reach nyrend, so only unit targets need this guard.
+            refuse_own_unit(&self.cfg, unit)?;
         }
         self.prune_stale();
         let qi = quote(incident, NAME_CHARS);
@@ -678,6 +683,9 @@ impl<P: Pidfds> Contain<P> {
                     }
                     _ => return Err("refused: no unit or live pid to stop".into()),
                 };
+                // stop_unit cgroup.kills the whole unit, so it must never land on nyrend's own
+                // unit either, even when the unit was derived from a pid-only hold (ca5f95-1).
+                refuse_own_unit(&self.cfg, &unit)?;
                 let qu = quote(&unit, NAME_CHARS);
                 let frozen = h.target.unit.is_some();
                 let freeze = knob(&self.cfg.cgroup_root, &unit, "cgroup.freeze");
@@ -949,10 +957,14 @@ fn check_unit(name: &str) -> Result<(), String> {
 /// cgroup v2 path (it may sit in a sub-cgroup of its unit), validated like any unit name.
 fn unit_of(cfg: &Config, pid: i32) -> Result<String, String> {
     let path = cgroup_path(&cfg.proc_root, pid)?;
-    let unit = path
-        .strip_prefix("/system.slice/")
-        .and_then(|rest| rest.split('/').next())
-        .filter(|u| !u.is_empty())
+    // The root-managed unit (`cgroup_unit`, the same resolver protection uses), required to sit
+    // directly under system.slice, where its cgroup.freeze lives.
+    let unit = nyren_common::cgroup_unit(&path)
+        .filter(|&u| {
+            path.strip_prefix("/system.slice/")
+                .and_then(|rest| rest.split('/').next())
+                == Some(u)
+        })
         .ok_or_else(|| {
             format!(
                 "refused: process is not in a system service (cgroup {})",
@@ -968,17 +980,22 @@ fn unit_of(cfg: &Config, pid: i32) -> Result<String, String> {
 /// sshd session. Unlike comm, a process can't change its cgroup without root.
 fn protected_cgroup(cfg: &Config, pid: i32) -> Result<(), String> {
     let path = cgroup_path(&cfg.proc_root, pid)?;
-    let mut dir = cfg.cgroup_root.clone();
-    let mut protected = false;
-    for c in path.split('/').filter(|c| !c.is_empty()) {
-        dir.push(c);
-        // The unit is what's judged: a slice holds no processes in cgroup v2, and below the
-        // unit is its own (Delegate=yes) tree, which the service can name freely.
-        if c.ends_with(".service") || c.ends_with(".scope") {
-            protected = protected_unit(cfg, c, &dir);
-            break;
+    // The unit is what's judged: a slice holds no processes in cgroup v2, and below the unit is
+    // its own (Delegate=yes) tree, which the service can name freely. `cgroup_unit` takes the
+    // outermost component, the same unit labelling and freezing use.
+    let protected = match nyren_common::cgroup_unit(&path) {
+        Some(unit) => {
+            let mut dir = cfg.cgroup_root.clone();
+            for c in path.split('/').filter(|c| !c.is_empty()) {
+                dir.push(c);
+                if c == unit {
+                    break;
+                }
+            }
+            protected_unit(cfg, unit, &dir)
         }
-    }
+        None => false,
+    };
     if protected {
         return Err(format!(
             "refused: protected process (cgroup {})",
@@ -997,6 +1014,24 @@ fn cgroup_path(proc_root: &Path, pid: i32) -> Result<String, String> {
         .find_map(|l| l.strip_prefix("0::"))
         .map(str::to_owned)
         .ok_or_else(|| "refused: process has no cgroup v2 path".into())
+}
+
+/// nyrend's own unit, from its own cgroup, so it never aims a freeze at the unit it runs in.
+/// `None` when its cgroup can't be read or it is in no unit.
+fn own_unit(cfg: &Config) -> Option<String> {
+    let path = cgroup_path(&cfg.proc_root, cfg.self_pid).ok()?;
+    nyren_common::cgroup_unit(&path).map(str::to_owned)
+}
+
+/// Refuses an action that would freeze or kill the whole cgroup of nyrend's own unit.
+fn refuse_own_unit(cfg: &Config, unit: &str) -> Result<(), String> {
+    if own_unit(cfg).as_deref() == Some(unit) {
+        return Err(format!(
+            "refused: that is nyrend's own unit {}",
+            quote(unit, NAME_CHARS)
+        ));
+    }
+    Ok(())
 }
 
 /// A control file (`cgroup.freeze`, `cgroup.kill`) of a unit's cgroup.

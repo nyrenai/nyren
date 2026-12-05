@@ -34,6 +34,7 @@ fn ev(pid: u32, ppid: u32, kind: EventKind) -> Event {
             cmdline: "sh -c curl --token hunter2 http://x".into(),
             ancestry: vec![(ppid, "node".into())],
             unit: None,
+            system_unit: None,
             start: None,
         },
         kind,
@@ -105,6 +106,41 @@ fn only_open_incidents_answer() {
         ErrorCode::Closed
     );
     assert!(r.close("inc-x-1-1").is_err());
+}
+
+/// An incident scoped on a system unit collects that unit's events (matched on the recorded
+/// system unit), but must not sweep in a process whose display label merely collides with it (a
+/// user/container unit named the same, `system_unit == None`). Fails without the system_unit match.
+#[test]
+fn evidence_scopes_by_the_system_unit_not_the_label() {
+    let t = tmp("unitscope");
+    let r = registry(&t, Limits::default());
+    let mut o = opened("inc-u-1-1", 4242);
+    o.unit = Some("system.slice/sshd.service".into());
+    r.open(o);
+    let rec = |pid, unit: Option<&str>, system_unit: Option<&str>, path: &str| {
+        // ppid 1 and ancestry outside the scope, so only the unit match can pull the event in.
+        let mut e = ev(pid, 1, open(path));
+        e.proc.unit = unit.map(str::to_owned);
+        e.proc.system_unit = system_unit.map(str::to_owned);
+        r.record(&e);
+    };
+    // A genuine sshd.service process (recorded system unit) is collected.
+    rec(
+        5555,
+        Some("sshd.service"),
+        Some("system.slice/sshd.service"),
+        "/genuine",
+    );
+    // A user unit whose label is sshd.service but has no system unit is NOT collected.
+    rec(6666, Some("sshd.service"), None, "/userleaf");
+    let a = trace(&r, "inc-u-1-1", all());
+    assert!(a.ok);
+    let paths: Vec<String> = events(&a)
+        .iter()
+        .map(|e| e["event"]["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(paths, ["/genuine"]);
 }
 
 #[test]

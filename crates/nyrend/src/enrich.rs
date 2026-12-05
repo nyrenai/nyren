@@ -27,7 +27,23 @@ struct Proc {
     exe: String,
     cmdline: String,
     unit: Option<String>,
+    system_unit: Option<String>,
     start: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct CgroupUnits {
+    label: Option<String>,
+    system_unit: Option<String>,
+}
+
+impl CgroupUnits {
+    fn from_path(path: &str) -> Self {
+        Self {
+            label: label_unit(path).map(str::to_owned),
+            system_unit: host_unit_of(path),
+        }
+    }
 }
 
 const VMLINUX_BTF: &str = "/sys/kernel/btf/vmlinux";
@@ -56,8 +72,8 @@ pub fn configure(ebpf: &mut Ebpf) -> Result<()> {
 pub struct Table {
     procs: HashMap<u32, Proc>,
     argv: HashMap<u32, Vec<String>>,
-    /// cgroup id (its directory's inode) -> the unit it belongs to.
-    units: HashMap<u64, Option<String>>,
+    /// cgroup id (its directory's inode) -> its display label and system unit.
+    units: HashMap<u64, CgroupUnits>,
 }
 
 impl Table {
@@ -84,11 +100,12 @@ impl Table {
         Some(p)
     }
 
-    /// Fills ancestry and unit from the table for events decoded outside it.
+    /// Fills ancestry and units from the table for events decoded outside it.
     pub fn complete(&mut self, mut ev: Event) -> Event {
         if let Some(p) = self.get(ev.proc.pid) {
             ev.proc.ppid = p.ppid;
             ev.proc.unit = p.unit;
+            ev.proc.system_unit = p.system_unit;
             ev.proc.start = p.start;
         }
         ev.proc.ancestry = self.ancestry(ev.proc.ppid);
@@ -127,10 +144,22 @@ impl Table {
                 // A short-lived process may be gone from /proc by now: the event's own
                 // parent and cgroup place it.
                 let ppid = if ev.ppid != 0 { ev.ppid } else { old.ppid };
-                let unit = proc_unit(pid)
-                    .or(old.unit)
-                    .or_else(|| self.unit_of_cgroup(ev.cgroup_id))
-                    .or_else(|| self.get(ppid).and_then(|p| p.unit));
+                // A readable cgroup is authoritative, even when it resolves to no unit (a user
+                // session or a container subtree): never inherit a unit from the parent then, or
+                // an off-chain container would borrow its runtime's unit (e.g. containerd.service)
+                // and its protection. Only a process gone from /proc with no cgroup id at all
+                // falls back to what the table and parent remember.
+                let units = match proc_cgroup_path(pid) {
+                    Some(path) => CgroupUnits::from_path(&path),
+                    None if ev.cgroup_id != 0 => self.units_of_cgroup(ev.cgroup_id),
+                    // Gone from /proc with no cgroup id: the LABEL may fall back to the parent's
+                    // (display parity), but the trust unit is NEVER inherited from a parent — an
+                    // untrusted child must not borrow a parent service's expected/freeze status.
+                    None => CgroupUnits {
+                        label: old.unit.or_else(|| self.get(ppid).and_then(|p| p.unit)),
+                        system_unit: None,
+                    },
+                };
                 self.procs.insert(
                     pid,
                     Proc {
@@ -138,7 +167,8 @@ impl Table {
                         comm: comm.clone(),
                         exe: filename.clone(),
                         cmdline: argv.join(" "),
-                        unit,
+                        unit: units.label,
+                        system_unit: units.system_unit,
                         // Exec keeps the start time.
                         start: old.start.or_else(|| proc_start(pid)),
                     },
@@ -204,6 +234,7 @@ impl Table {
                 cmdline: p.cmdline,
                 ancestry,
                 unit: p.unit,
+                system_unit: p.system_unit,
                 start: p.start,
             }
             .bound(),
@@ -213,35 +244,23 @@ impl Table {
 }
 
 impl Table {
-    /// The unit of cgroup `id`, by its directory's inode; the tree is walked again on a miss.
-    fn unit_of_cgroup(&mut self, id: u64) -> Option<String> {
-        if id == 0 {
-            return None;
-        }
+    /// The units of cgroup `id`, by its directory's inode; the tree is walked again on a miss.
+    fn units_of_cgroup(&mut self, id: u64) -> CgroupUnits {
         if let Some(u) = self.units.get(&id) {
             return u.clone();
         }
         self.units.clear();
-        walk_cgroups(Path::new(CGROUP_ROOT), None, 0, &mut self.units);
-        self.units.entry(id).or_insert(None).clone()
+        let root = Path::new(CGROUP_ROOT);
+        walk_cgroups(root, root, 0, &mut self.units);
+        self.units.entry(id).or_default().clone()
     }
 }
 
-/// Records every cgroup directory's inode with the innermost `.service`/`.scope` above it.
-fn walk_cgroups(
-    dir: &Path,
-    unit: Option<&str>,
-    depth: u32,
-    out: &mut HashMap<u64, Option<String>>,
-) {
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let unit = if name.ends_with(".service") || name.ends_with(".scope") {
-        Some(name)
-    } else {
-        unit
-    };
-    if let Ok(m) = fs::metadata(dir) {
-        out.insert(m.ino(), unit.map(str::to_owned));
+/// Records each cgroup directory's display label and system unit from its path under `root`.
+fn walk_cgroups(root: &Path, dir: &Path, depth: u32, out: &mut HashMap<u64, CgroupUnits>) {
+    if let (Ok(rel), Ok(m)) = (dir.strip_prefix(root), fs::metadata(dir)) {
+        let rel = format!("/{}", rel.to_string_lossy());
+        out.insert(m.ino(), CgroupUnits::from_path(&rel));
     }
     if depth >= 6 {
         return;
@@ -249,7 +268,7 @@ fn walk_cgroups(
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         if e.file_type().is_ok_and(|t| t.is_dir()) {
-            walk_cgroups(&e.path(), unit, depth + 1, out);
+            walk_cgroups(root, &e.path(), depth + 1, out);
         }
     }
 }
@@ -279,6 +298,7 @@ fn from_proc(pid: u32) -> Option<Proc> {
             .unwrap_or_default(),
         cmdline: proc_cmdline(pid).join(" "),
         unit: proc_unit(pid),
+        system_unit: proc_system_unit(pid),
         start: proc_start(pid),
     })
 }
@@ -299,12 +319,28 @@ fn proc_cmdline(pid: u32) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn proc_unit(pid: u32) -> Option<String> {
+/// The `0::` cgroup v2 path of `pid`, or `None` if /proc/<pid>/cgroup can't be read (the process
+/// is gone). A readable path with no unit is distinct from an unreadable one.
+pub(crate) fn proc_cgroup_path(pid: u32) -> Option<String> {
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
-    path.rsplit('/')
-        .find(|c| c.ends_with(".service") || c.ends_with(".scope"))
-        .map(str::to_string)
+    cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
+}
+
+pub(crate) fn proc_unit(pid: u32) -> Option<String> {
+    label_unit(&proc_cgroup_path(pid)?).map(str::to_string)
+}
+
+/// The recorded host-unit value of a cgroup path: the slice chain down to the outermost unit
+/// (`system.slice/nginx.service`, `nyren.slice/nyrend.service`, `machine.slice/c1.slice/x.scope`,
+/// `init.scope`), or `None` for a user session (user.slice at any depth) or a unit-less path.
+pub(crate) fn host_unit_of(path: &str) -> Option<String> {
+    host_unit(path).map(str::to_owned)
+}
+
+fn proc_system_unit(pid: u32) -> Option<String> {
+    host_unit_of(&proc_cgroup_path(pid)?)
 }
 
 #[cfg(test)]
@@ -350,6 +386,7 @@ mod tests {
                 ppid: 1,
                 comm: "nginx".into(),
                 unit: Some("harness-svc.service".into()),
+                system_unit: Some("system.slice/harness-svc.service".into()),
                 ..Proc::default()
             },
         );
@@ -359,10 +396,72 @@ mod tests {
             .unwrap();
         assert_eq!(ev.proc.ppid, 4000);
         assert_eq!(ev.proc.unit.as_deref(), Some("harness-svc.service"));
+        // The display label falls back to the parent's, but the trust unit is never inherited.
+        assert_eq!(ev.proc.system_unit, None);
         assert_eq!(
             ev.proc.ancestry.first().map(|(p, c)| (*p, c.as_str())),
             Some((4000, "nginx"))
         );
+    }
+
+    /// walk_cgroups labels each inode exactly as `label_unit` labels the path: a delegated
+    /// sub-cgroup under system.slice is attributed to the outermost system unit, and a
+    /// user-session subtree keeps its innermost leaf (the label the detector was tuned on).
+    #[test]
+    fn walk_cgroups_matches_label_unit() {
+        let base = std::env::temp_dir().join(format!(
+            "nyren-enrich-cg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inner = base.join("system.slice/evil.service/nyrend.service/sub");
+        fs::create_dir_all(&inner).unwrap();
+        let user = base.join("user.slice/user-1000.slice/user@1000.service/app.slice/x.scope");
+        fs::create_dir_all(&user).unwrap();
+        let mut out = HashMap::new();
+        walk_cgroups(&base, &base, 0, &mut out);
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        let unit = |p: &Path| out.get(&ino(p)).map(|units| units.label.clone());
+        // The delegated impostor sub-cgroup and anything under it stay attributed to evil.service.
+        assert_eq!(
+            unit(&base.join("system.slice/evil.service")),
+            Some(Some("evil.service".to_owned()))
+        );
+        assert_eq!(
+            unit(&base.join("system.slice/evil.service/nyrend.service")),
+            Some(Some("evil.service".to_owned()))
+        );
+        assert_eq!(unit(&inner), Some(Some("evil.service".to_owned())));
+        // A slice holds no unit. A user session keeps its innermost leaf (label parity): the
+        // app scope for the leaf, the manager's own name for the manager dir.
+        assert_eq!(unit(&base.join("system.slice")), Some(None));
+        assert_eq!(unit(&user), Some(Some("x.scope".to_owned())));
+        assert_eq!(out[&ino(&user)].system_unit, None);
+        // The recorded trust/group unit is the top-slice-qualified host unit: the outermost unit
+        // under system.slice (the delegated impostor stays evil.service, never nyrend.service).
+        assert_eq!(
+            out[&ino(&inner)].system_unit.as_deref(),
+            Some("system.slice/evil.service")
+        );
+        assert_eq!(
+            unit(&base.join("user.slice/user-1000.slice/user@1000.service")),
+            Some(Some("user@1000.service".to_owned()))
+        );
+        // A host unit in a non-system root-managed slice is qualified by that slice, so it can
+        // never share a recorded value (and thus a group/scope) with a same-named user unit.
+        let host = base.join("nyren.slice/nyrend.service");
+        fs::create_dir_all(&host).unwrap();
+        let mut out2 = HashMap::new();
+        walk_cgroups(&base, &base, 0, &mut out2);
+        assert_eq!(
+            out2[&ino(&host)].system_unit.as_deref(),
+            Some("nyren.slice/nyrend.service")
+        );
+        assert_eq!(out2[&ino(&host)].label.as_deref(), Some("nyrend.service"));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// Exec keeps the start time already known for the pid; a pid not yet known gets the one

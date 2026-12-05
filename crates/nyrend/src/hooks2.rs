@@ -102,6 +102,7 @@ fn to_event(ev: &HookEvent) -> Option<Event> {
         cmdline,
         ancestry: Vec::new(),
         unit: None,
+        system_unit: None,
         start: fs::read_to_string(format!("{proc_dir}/stat"))
             .ok()
             .and_then(|s| nyren_evidence::procinfo::start_ticks(&s)),

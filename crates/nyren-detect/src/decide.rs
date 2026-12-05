@@ -172,7 +172,7 @@ pub fn is_base_guard(c: &Candidate) -> bool {
     c.decision == Decision::Signature && HOST_GUARDS.contains(&c.rule.as_str())
 }
 
-/// Offline unit resolver: uses only the unit recorded on the event itself.
+/// Offline unit resolver: uses only the system unit recorded on the event itself.
 pub fn recorded_unit(_pid: u32, hint: Option<&str>) -> Option<String> {
     hint.map(str::to_owned)
 }
@@ -214,6 +214,7 @@ pub fn candidate(
                 pid: proc.pid,
                 comm: proc.comm.clone(),
                 unit: proc.unit.clone(),
+                system_unit: proc.system_unit.clone(),
                 start: proc.start,
             },
             window,
@@ -273,8 +274,8 @@ pub fn verdict_prompt_with(host: &str, c: &Candidate, memory: Option<&str>) -> S
 /// `custom_rule` is the profile `[[rules]]` entry or rule pack rule that matched, if any; it
 /// freezes unless `mode` is [`Mode::ModelOnly`], where it goes to the model. `guard` is true
 /// for built-in guards ([`HOST_GUARDS`]) or freeze custom rules. `unit_of`
-/// resolves the systemd unit for a pid given an optional recorded hint (`nyrend` checks `/proc`
-/// through its cache; the eval passes [`recorded_unit`]). `fragment` gives a unit's
+/// resolves the system unit for a pid given an optional recorded hint (`nyrend` prefers it and
+/// falls back to `/proc`; the eval passes [`recorded_unit`]). `fragment` gives a unit's
 /// FragmentPath (`nyrend` asks systemctl; the eval passes [`packaged_fragment`]). When
 /// `verdict` is `Some(p)`, compares the model probability against `threshold` (a core unit
 /// downgrades a freeze to [`Path::CoreUnit`]); when `None`, the candidate is
@@ -337,15 +338,29 @@ fn resolve_units(
 ) -> (&str, &str, Vec<String>) {
     if let Some(ev) = candidate.window.events.last() {
         let p = &ev.proc;
-        let units = std::iter::once((p.pid, p.unit.as_deref()))
-            .chain(p.ancestry.iter().map(|(pid, _)| (*pid, None)))
-            .filter_map(|(pid, hint)| unit_of(pid, hint))
-            .collect();
+        // The recorded unit is top-slice-qualified; the bare `system.slice/` name is what the
+        // name-based core/expected check matches, so a non-`system.slice` unit grants no trust.
+        let units = std::iter::once((
+            p.pid,
+            p.system_unit
+                .as_deref()
+                .and_then(nyren_common::system_unit_name),
+        ))
+        .chain(p.ancestry.iter().map(|(pid, _)| (*pid, None)))
+        .filter_map(|(pid, hint)| unit_of(pid, hint))
+        .collect();
         (p.name(), p.comm.as_str(), units)
     } else {
-        let units = unit_of(candidate.target.pid, candidate.target.unit.as_deref())
-            .into_iter()
-            .collect();
+        let units = unit_of(
+            candidate.target.pid,
+            candidate
+                .target
+                .system_unit
+                .as_deref()
+                .and_then(nyren_common::system_unit_name),
+        )
+        .into_iter()
+        .collect();
         (
             candidate.target.comm.as_str(),
             candidate.target.comm.as_str(),
@@ -391,6 +406,7 @@ mod tests {
             cmdline: "sh -c id".into(),
             ancestry: vec![(10, "ascii-agent".into()), (1, "systemd".into())],
             unit: unit.map(str::to_owned),
+            system_unit: None,
             start: None,
         };
         let ev = Event {
@@ -414,6 +430,7 @@ mod tests {
                 pid: proc.pid,
                 comm: proc.comm,
                 unit: proc.unit,
+                system_unit: proc.system_unit.clone(),
                 start: None,
             },
             window: Window {
@@ -506,6 +523,49 @@ mod tests {
         }
     }
 
+    /// Only a recorded system sshd.service earns the offline expected-service exemption.
+    #[test]
+    fn expected_follows_the_system_unit_not_the_label() {
+        let profile = Profile {
+            rules: Vec::new(),
+            expect: Vec::new(),
+            core_units: Vec::new(),
+            expect_core: true,
+            ..Profile::strict()
+        };
+        let mut c = sample_candidate("x", Decision::Signature, 0.2, Some("sshd.service"));
+        let p = decide(
+            &c,
+            None,
+            false,
+            &profile,
+            recorded_unit,
+            packaged_fragment,
+            0.9,
+            Some(0.2),
+            Mode::RulesThenModel,
+        );
+        assert!(!matches!(p, Path::Expected { .. }), "{p:?}");
+        c.window.events[0].proc.system_unit = Some("system.slice/sshd.service".into());
+        let p = decide(
+            &c,
+            None,
+            false,
+            &profile,
+            recorded_unit,
+            packaged_fragment,
+            0.9,
+            Some(0.2),
+            Mode::RulesThenModel,
+        );
+        assert_eq!(
+            p,
+            Path::Expected {
+                unit: "sshd.service".into()
+            }
+        );
+    }
+
     #[test]
     fn mode_names() {
         for m in Mode::ALL {
@@ -520,12 +580,15 @@ mod tests {
     #[test]
     fn guard_freezes_and_ignores_expectation() {
         let profile = boat_like();
-        let c = sample_candidate(
+        let mut c = sample_candidate(
             "preload_write",
             Decision::Signature,
             0.95,
             Some("ascii-agent.service"),
         );
+        // Make it genuinely expected (recorded system unit), so this proves the guard is checked
+        // before expectation, not that the candidate simply fails to qualify.
+        c.window.events[0].proc.system_unit = Some("system.slice/ascii-agent.service".into());
         let p = decide(
             &c,
             None,
@@ -564,12 +627,13 @@ mod tests {
     #[test]
     fn core_unit_expected_only_with_a_packaged_unit_file() {
         let strict = Profile::strict();
-        let c = sample_candidate(
+        let mut c = sample_candidate(
             "service_spawned_shell",
             Decision::Ambiguous,
             0.6,
             Some("cron.service"),
         );
+        c.window.events[0].proc.system_unit = Some("system.slice/cron.service".into());
         let etc = |u: &str| Some(format!("/etc/systemd/system/{u}"));
         let run = |fragment: &dyn Fn(&str) -> Option<String>| {
             decide(
@@ -603,12 +667,13 @@ mod tests {
     fn container_runtime_daemons_are_not_frozen_on_a_model_verdict() {
         let strict = Profile::strict();
         let run = |unit: &str| {
-            let c = sample_candidate(
+            let mut c = sample_candidate(
                 "service_spawned_shell",
                 Decision::Ambiguous,
                 0.6,
                 Some(unit),
             );
+            c.window.events[0].proc.system_unit = Some(format!("system.slice/{unit}"));
             decide(
                 &c,
                 None,
@@ -638,12 +703,13 @@ mod tests {
     #[test]
     fn expected_suppresses_non_guard() {
         let profile = boat_like();
-        let c = sample_candidate(
+        let mut c = sample_candidate(
             "service_spawned_shell",
             Decision::Ambiguous,
             0.6,
             Some("ascii-cmd.scope"),
         );
+        c.window.events[0].proc.system_unit = Some("system.slice/ascii-cmd.scope".into());
         let p = decide(
             &c,
             None,
@@ -745,12 +811,15 @@ mod tests {
     fn customer_freeze_rule_wins_over_expectation_and_model() {
         let profile = boat_like();
         let r = &profile.rules[0];
-        let c = sample_candidate(
+        let mut c = sample_candidate(
             &r.name,
             Decision::Signature,
             1.0,
             Some("ascii-agent.service"),
         );
+        // Genuinely expected (recorded system unit) so this proves the freeze rule wins over
+        // expectation, not that the candidate merely fails to qualify for it.
+        c.window.events[0].proc.system_unit = Some("system.slice/ascii-agent.service".into());
         let p = decide(
             &c,
             Some(r),

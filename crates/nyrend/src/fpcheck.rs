@@ -286,10 +286,14 @@ fn gather(reg: &Registry, f: &Frozen) -> (Extra, Vec<nyren_detect::Event>) {
             Some(v)
         })
         .collect();
+    // The host unit file is meaningful only for a genuine system unit; use the trust unit, not the
+    // display label, so a user/container unit named like a host service cannot pull the host's
+    // unit file in and bias the FP check.
     let unit_file =
         f.c.target
-            .unit
+            .system_unit
             .as_deref()
+            .and_then(nyren_common::system_unit_name)
             .and_then(super::fragment)
             .and_then(|path| {
                 let a = ask(

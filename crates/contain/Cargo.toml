@@ -7,6 +7,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+nyren-common = { path = "../nyren-common" }
 # For the nyren-contain bin only: the library's API carries no wire or serde types.
 nyren-proto = { path = "../nyren-proto" }
 serde = { version = "1", features = ["derive"] }

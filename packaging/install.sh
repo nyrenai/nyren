@@ -5,7 +5,7 @@
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).
 # --self-protect turns on BPF-LSM self-protection (--enforce) and adds bpf to the kernel's LSM list.
-# The model defaults to Granite 4.0 350M Q4_K_M, downloaded from the vendor when no model is installed yet.
+# The model defaults to Nyren-1 Q4_K_M, downloaded from Hugging Face when no model is installed yet.
 # A model given here always replaces the installed one; --model-sha256 <hex> checks it first.
 # The model keeps its file name under /var/lib/nyren (nyrend picks its default threshold by that name)
 # and NYREN_MODEL in /etc/nyren/nyrend.env points at it.
@@ -35,8 +35,8 @@ done
 for arg in "$@"; do
   case "$arg" in -?*) die "options go before the model and the control plane: $arg" ;; esac
 done
-default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q4_K_M.gguf
-default_model_sha256=771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52
+default_model=https://huggingface.co/nyren/nyren-1/resolve/REPLACE_WITH_NYREN_1_COMMIT/nyren-1-Q4_K_M.gguf
+default_model_sha256=REPLACE_WITH_NYREN_1_Q4_K_M_SHA256
 model=${1:-}
 control_plane=${2:-}
 [ -z "$model_sha256" ] || [ -n "$model" ] || die "--model-sha256 checks a model given after it"

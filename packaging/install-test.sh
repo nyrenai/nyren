@@ -92,6 +92,13 @@ check "unknown profile: fails" '[ "$code" != 0 ]'
 check "unknown profile: names it" 'grep -q "unknown profile '"'"'nope'"'"'" <<< "$out"'
 check "unknown profile: installs nothing" '[ ! -e /usr/local/bin/nyrend ] && [ ! -e /etc/nyren/profile.toml ]'
 
+for args in "--profile" "--licence" "--model-sha256" "--model-sha256 abc" "--bogus" "--profile=boat" "x.gguf --self-protect" "a b c" "--profile ../profiles/strict"; do
+  clean
+  # shellcheck disable=SC2086 # split on purpose
+  run -- $args
+  check "bad arguments ($args): fail, install nothing" '[ "$code" != 0 ] && [ ! -e /usr/local/bin/nyrend ]'
+done
+
 model_env() { sed -n 's/^NYREN_MODEL=//p' /etc/nyren/nyrend.env; }
 
 clean
@@ -116,6 +123,8 @@ run STUB_RUNNING=1 -- https://example.com/login.gguf
 check "a failed run on a running host lifts its kill switch" '[ "$code" != 0 ] && [ ! -e /run/nyren/disable-enforce ]'
 run -- "$work/nyren-1 preview.gguf"
 check "a model name with a space keeps its prefix" '[ "$(model_env)" = /var/lib/nyren/nyren-1_preview.gguf ]'
+run -- https://example.com/models/incidents
+check "a model name always ends in .gguf" '[ "$(model_env)" = /var/lib/nyren/incidents.gguf ] && [ -f /var/lib/nyren/incidents.gguf ]'
 run -- "$work/local.gguf"
 check "re-run with a local model: replaces the model" '[ "$(model_env)" = /var/lib/nyren/local.gguf ] && [ "$(cat /var/lib/nyren/local.gguf)" = GGUFlocal ] && [ "$(ls -A /var/lib/nyren)" = local.gguf ]'
 run -- --model-sha256 "$(sha256sum "$work/local.gguf" | cut -d' ' -f1)" "$work/local.gguf"
@@ -130,12 +139,12 @@ echo old-granite > /var/lib/nyren/model.gguf
 printf 'NYREN_CONTROL_PLANE=wss://control-plane.nyren.ai/v1/uplink\nNYREN_MODEL=/var/lib/nyren/model.gguf\nNYREND_ARGS=\n' > /etc/nyren/nyrend.env
 run --
 check "host from an older release: re-run keeps model.gguf" '[ "$(model_env)" = /var/lib/nyren/model.gguf ] && [ "$(cat /var/lib/nyren/model.gguf)" = old-granite ] && ! grep -q "^curl" "$log"'
-sed -i 's|^NYREN_MODEL=.*|NYREN_MODEL="/var/lib/nyren/model.gguf"|' /etc/nyren/nyrend.env
+sed -i 's|^NYREN_MODEL=.*|NYREN_MODEL= "/var/lib/nyren/model.gguf" |' /etc/nyren/nyrend.env
 run --
 check "a quoted NYREN_MODEL is kept too" '! grep -q "^curl" "$log" && [ "$(cat /var/lib/nyren/model.gguf)" = old-granite ]'
 
 clean
-sed -i "s/^default_model_sha256=.*/default_model_sha256=$(printf 0%.0s $(seq 64))/" "$pkg/install.sh"
+sed -i "s/^default_model_sha256=.*/default_model_sha256=0000000000000000000000000000000000000000000000000000000000000000/" "$pkg/install.sh"
 run --
 check "default model with a wrong checksum: fails, nothing left" '[ "$code" != 0 ] && [ -z "$(ls -A /var/lib/nyren)" ]'
 sed -i "s/^default_model_sha256=.*/default_model_sha256=$stub_sha/" "$pkg/install.sh"
@@ -152,6 +161,15 @@ clean
 run -- --licence abc_123
 check "licence: written 0600" '[ "$(stat -c %a /etc/nyren/licence.env)" = 600 ] && grep -qx NYREN_LICENCE_KEY=abc_123 /etc/nyren/licence.env'
 check "fresh env file has no NYREN_GATEWAY" '! grep -q NYREN_GATEWAY /etc/nyren/nyrend.env'
+printf 'NYREN_CONTROL_PLANE=keep:1\nNYREN_GATEWAY=keep:1\nNYREN_MODEL=/var/lib/nyren/model.gguf\nNYREND_ARGS= --enforce\n' > /etc/nyren/nyrend.env
+run --
+check "re-run without a control plane keeps nyrend.env" 'grep -qx NYREN_CONTROL_PLANE=keep:1 /etc/nyren/nyrend.env && grep -qx NYREN_GATEWAY=keep:1 /etc/nyren/nyrend.env && grep -qx "NYREND_ARGS= --enforce" /etc/nyren/nyrend.env'
+check "re-run without --licence keeps licence.env" 'grep -qx NYREN_LICENCE_KEY=abc_123 /etc/nyren/licence.env'
+run -- "" wss://cp.example.com/v1/uplink
+check "an empty model argument keeps the model and sets the control plane" '[ "$code" = 0 ] && grep -qx NYREN_CONTROL_PLANE=wss://cp.example.com/v1/uplink /etc/nyren/nyrend.env && ! grep -q "^curl" "$log"'
+sed -i '/^NYREN_CONTROL_PLANE=/d' /etc/nyren/nyrend.env
+run -- "" keep:2
+check "a control plane is appended when the line is missing" 'grep -qx NYREN_CONTROL_PLANE=keep:2 /etc/nyren/nyrend.env'
 
 rm -rf "$work"
 [ "$fail" = 0 ] && echo "install-test: all passed"

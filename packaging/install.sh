@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install nyrend on Ubuntu 24.04 and start it. Idempotent.
-# usage: sudo ./install.sh [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [model path or URL] [control plane host:port | wss://host/path]
+# usage: sudo ./install.sh [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
 # --licence (or --license) writes the key to /etc/nyren/licence.env (0600); a re-run without it keeps that file.
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).
@@ -15,6 +15,7 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || exec sudo NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@"
 
 here=$(cd "$(dirname "$0")" && pwd)
+die() { echo "install.sh: $*" >&2; exit 1; }
 profile=strict
 profile_given=
 self_protect=
@@ -22,26 +23,30 @@ licence=
 model_sha256=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile) profile=$2; profile_given=1; shift 2 ;;
+    --profile) [ $# -ge 2 ] || die "--profile needs a name"; profile=$2; profile_given=1; shift 2 ;;
     --self-protect) self_protect=1; shift ;;
-    --licence|--license) licence=$2; shift 2 ;;
-    --model-sha256) model_sha256=$2; shift 2 ;;
+    --licence|--license) [ $# -ge 2 ] || die "$1 needs a key"; licence=$2; shift 2 ;;
+    --model-sha256) [ $# -ge 2 ] || die "--model-sha256 needs a checksum"; model_sha256=$2; shift 2 ;;
+    -?*) die "unknown option $1" ;;
     *) break ;;
   esac
+done
+[ $# -le 2 ] || die "too many arguments: options go before the model and the control plane"
+for arg in "$@"; do
+  case "$arg" in -?*) die "options go before the model and the control plane: $arg" ;; esac
 done
 default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q4_K_M.gguf
 default_model_sha256=771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52
 model=${1:-}
 control_plane=${2:-}
+[ -z "$model_sha256" ] || [ -n "$model" ] || die "--model-sha256 checks a model given after it"
 
 if [ -z "$profile_given" ] && systemctl cat ascii-agent.service >/dev/null 2>&1; then
   profile=boat
   echo "Boat agent detected and no --profile given: using the boat profile (--profile <name> picks another)."
 fi
-if [ ! -f "$here/profiles/$profile.toml" ]; then
-  echo "install.sh: unknown profile '$profile': $here/profiles/$profile.toml does not exist" >&2
-  exit 1
-fi
+case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
+[ -f "$here/profiles/$profile.toml" ] || die "unknown profile '$profile': $here/profiles/$profile.toml does not exist"
 
 # A running nyrend freezes whoever writes its files and, with --enforce, refuses the stop signal,
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
@@ -65,7 +70,7 @@ install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
 install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 
 [ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
-installed=$(sed -n 's/^NYREN_MODEL=//p' /etc/nyren/nyrend.env | tail -n 1)
+installed=$(sed -n 's/^NYREN_MODEL=[[:space:]]*//p' /etc/nyren/nyrend.env | tail -n 1 | sed 's/[[:space:]]*$//')
 installed=${installed#[\"\']}
 installed=${installed%[\"\']}
 if [ -z "$model" ] && { [ -z "$installed" ] || [ ! -s "$installed" ]; }; then
@@ -73,10 +78,11 @@ if [ -z "$model" ] && { [ -z "$installed" ] || [ ! -s "$installed" ]; }; then
   model_sha256=$default_model_sha256
 fi
 if [ -n "$model" ]; then
-  name=${model%%[?#]*}
+  name=$model
+  case "$model" in http://*|https://*) name=${name%%[?#]*} ;; esac
   name=${name##*/}
   name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' _)
-  case "$name" in ''|.*) name=model.gguf ;; esac
+  case "$name" in ''|.*) name=model.gguf ;; *.gguf) ;; *) name=$name.gguf ;; esac
   dest=/var/lib/nyren/$name
   part=$(mktemp /var/lib/nyren/.model.XXXXXX)
   case "$model" in
@@ -136,4 +142,4 @@ fi
 systemctl daemon-reload
 systemctl restart nyrend
 [ -n "$switch" ] && rm -f /run/nyren/disable-enforce
-systemctl --no-pager status nyrend | head -n 5
+systemctl --no-pager --lines=0 status nyrend

@@ -10,6 +10,7 @@ base_url=${BASE_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-s
 model_url=${MODEL_URL:-$(sed -n 's/^default_model=//p' "$root/packaging/install.sh")}
 model_sha256=${MODEL_SHA256:-}
 [ -n "${MODEL_URL:-}" ] || model_sha256=$(sed -n 's/^default_model_sha256=//p' "$root/packaging/install.sh")
+[ -n "$model_url" ] && { [ -n "${MODEL_URL:-}" ] || [ -n "$model_sha256" ]; } || { echo "image.sh: no default model or checksum in install.sh" >&2; exit 1; }
 model_name=${model_url%%[?#]*}
 model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
 case "$model_name" in ''|.*) model_name=model.gguf ;; esac

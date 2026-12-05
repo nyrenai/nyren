@@ -318,8 +318,10 @@ enum Held {
     /// A unit's cgroup directory and its inode at the freeze: a unit stopped or restarted
     /// gets a new (or no) cgroup.
     Unit(PathBuf, u64),
-    /// A pid and, when known, its start time: a reused pid is another process.
-    Pid(u32, Option<u64>),
+    /// One or more SIGSTOP'd pids, each with its start time when known (a reused pid is
+    /// another process). `[0]` is the original target; later entries are siblings absorbed
+    /// into this incident while it was open (pid-only mode, where no cgroup covers them).
+    Pid(Vec<(u32, Option<u64>)>),
     Nothing,
 }
 
@@ -336,7 +338,7 @@ impl Incident {
                     Err(_) => Held::Nothing,
                 }
             }
-            (true, None, Some(pid)) if pid > 0 => Held::Pid(pid as u32, target.start),
+            (true, None, Some(pid)) if pid > 0 => Held::Pid(vec![(pid as u32, target.start)]),
             _ => Held::Nothing,
         };
         let pid = target.pid.filter(|p| *p > 0).map(|p| p as u32);
@@ -363,6 +365,53 @@ impl Incident {
         self.pid.is_some_and(alive) || self.last.get().elapsed() < DRY_RUN_WINDOW
     }
 
+    /// This incident holds its processes by pid (SIGSTOP), not through a unit's cgroup: a
+    /// later related process is not covered by any freeze, so it must be held on its own pid.
+    fn pid_hold(&self) -> bool {
+        matches!(self.held, Held::Pid(_))
+    }
+
+    /// The candidate `(pid, start)` is already one of this incident's held pids — the SAME
+    /// process, not just the same pid number. A pid reused since (different start) is NOT held,
+    /// so it is adopted fresh rather than skipped.
+    fn held_pid(&self, pid: u32, start: Option<u64>) -> bool {
+        matches!(&self.held, Held::Pid(pids)
+            if pids.iter().any(|(p, s)| *p == pid && *s == start && same_process(pid, *s)))
+    }
+
+    /// Some held pid is still the SAME live process at `pid`; a recycled pid does not count.
+    fn holds_live_pid(&self, pid: u32) -> bool {
+        matches!(&self.held, Held::Pid(pids)
+            if pids.iter().any(|(p, s)| *p == pid && same_process(pid, *s)))
+    }
+
+    /// Live held pids: the primary and absorbed siblings whose process is still present.
+    fn live_held(&self) -> usize {
+        match &self.held {
+            Held::Pid(pids) => pids
+                .iter()
+                .filter(|(p, s)| same_process(*p, *s) && alive(*p))
+                .count(),
+            _ => 0,
+        }
+    }
+
+    /// Records a sibling absorbed into a pid-only incident, so this incident's tamper re-assert
+    /// covers its pid too (the executor already holds it under the same id). Exited or recycled
+    /// entries are dropped first, so the list stays bounded by the live count and a reused pid
+    /// cannot linger as a stale "held" entry.
+    fn absorb_pid(&mut self, pid: u32, start: Option<u64>) {
+        if let Held::Pid(pids) = &mut self.held {
+            pids.retain(|(p, s)| same_process(*p, *s) && alive(*p));
+            if !pids.iter().any(|(p, _)| *p == pid) {
+                pids.push((pid, start));
+            }
+        }
+        if !self.members.contains(&pid) {
+            self.members.push(pid);
+        }
+    }
+
     /// Something of it is still frozen: the same unit instance with its cgroup frozen, or
     /// the stopped pid.
     fn frozen(&self) -> bool {
@@ -371,13 +420,14 @@ impl Incident {
                 fs::metadata(dir).is_ok_and(|m| m.ino() == *ino)
                     && fs::read_to_string(dir.join("cgroup.freeze")).is_ok_and(|f| f.trim() == "1")
             }
-            Held::Pid(pid, start) => {
+            // Still frozen while ANY held pid (the target or an absorbed sibling) is stopped.
+            Held::Pid(pids) => pids.iter().any(|(pid, start)| {
                 same_process(*pid, *start)
                     && fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
                         s.rsplit_once(") ")
                             .is_some_and(|(_, rest)| rest.starts_with('T') || rest.starts_with('t'))
                     })
-            }
+            }),
             Held::Nothing => false,
         }
     }
@@ -411,13 +461,15 @@ impl Incident {
                     (!now.starts_with(dir)).then(|| Undone::MovedOut(dir.clone(), pid))
                 })
             }
-            Held::Pid(pid, start) => {
+            // The first held pid (target or absorbed sibling) that is the same process but
+            // running again: someone resumed our SIGSTOP. One per tick; the next catches the rest.
+            Held::Pid(pids) => pids.iter().find_map(|(pid, start)| {
                 if !same_process(*pid, *start) {
                     return None;
                 }
                 let state = proc_state(*pid)?;
                 (!matches!(state, 'T' | 't' | 'Z' | 'X')).then_some(Undone::Resumed(*pid))
-            }
+            }),
             Held::Nothing => None,
         }
     }
@@ -1070,9 +1122,11 @@ impl Out {
     }
 
     /// Ends a hold. `resume` sends SIGCONT; false leaves the stop to whoever froze it next.
-    fn unhold(&self, pid: u32, resume: bool, why: &str) {
+    /// Ends a pre-verdict hold; returns whether one was in effect. `resume` sends SIGCONT,
+    /// false leaves the stop to whoever froze it next.
+    fn unhold(&self, pid: u32, resume: bool, why: &str) -> bool {
         let Some(since) = self.holds.lock().unwrap().remove(&pid) else {
-            return;
+            return false;
         };
         if resume {
             signal(pid, libc::SIGCONT);
@@ -1081,6 +1135,7 @@ impl Out {
             "nyrend: hold pid {pid} ended after {} ms: {why}",
             since.elapsed().as_millis()
         );
+        true
     }
 
     /// Holds without a verdict in time are resumed: a stuck model never leaves anything paused.
@@ -1097,8 +1152,23 @@ impl Out {
             .map(|(pid, _)| *pid)
             .collect();
         for pid in expired {
-            self.unhold(pid, true, "no verdict in time");
+            // Never resume a pid an incident has adopted onto its own hold (its SIGSTOP is the
+            // containment now): just drop the stale pre-verdict entry. This closes the race
+            // where expiry would SIGCONT a sibling `related()` has just taken over.
+            let resume = !self.held_in_incident(pid);
+            self.unhold(pid, resume, "no verdict in time");
         }
+    }
+
+    /// The SAME live process at `pid` is held on its own pid by some open pid-only incident. A
+    /// pid reused by a new process does NOT count, so a later candidate that happens to reuse an
+    /// old incident's pid still has its own pre-verdict stop resumed on expiry.
+    fn held_in_incident(&self, pid: u32) -> bool {
+        self.trees
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| matches!(t, Tree::Open(i) if i.holds_live_pid(pid)))
     }
 
     /// The candidate back if it is the first in its tree (now pending); otherwise it is
@@ -1243,11 +1313,94 @@ impl Out {
         }
     }
 
+    /// At most this many pids held under one pid-only incident (the primary plus absorbed
+    /// siblings): a bound on fds and on the sequential wait a kill/stop_unit holds the executor
+    /// mutex for, so a flood of same-group processes cannot exhaust fds or stall other verdicts.
+    const MAX_HELD_PER_INCIDENT: usize = 256;
+
+    /// Holds a related process on its own pid under a pid-only incident (SIGSTOP via the
+    /// shared executor, so the incident's thaw/kill/stop_unit reach it). Returns Ok(()) if it
+    /// is now held, or Err(gone) where `gone` is true when the incident is no longer in the
+    /// executor (so the tree entry is stale and should be dropped).
+    fn hold_sibling(&self, c: &Candidate, inc: &str) -> Result<(), bool> {
+        // Always pid-only: the group it joins is contained per-process, whatever unit it names.
+        // Pass the start time captured when the candidate was enriched (not one re-read now,
+        // which a pid reused since would supply); with it the executor binds to this exact
+        // process, and without it `hold_also` falls back to a fresh comm check at hold time.
+        let target = Target {
+            pid: Some(c.target.pid as i32),
+            comm: Some(c.target.comm.clone()),
+            unit: None,
+            start: c.target.start,
+        };
+        match self.contain.lock().unwrap().hold_also(inc, &target) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let gone = e.contains("not frozen by us");
+                eprintln!(
+                    "nyrend: related pid {} not held on its own pid ({e}); resuming it",
+                    c.target.pid
+                );
+                Err(gone)
+            }
+        }
+    }
+
     /// A later candidate in a tree with an open incident goes up as part of that incident.
     fn related(&self, c: &Candidate, inc: &str) {
-        // Its tree's freeze (a unit's cgroup) holds it now, or it was a pid freeze of the
-        // parent alone: either way our pause ends here.
-        self.unhold(c.target.pid, true, "attached to an incident");
+        // In unit mode the incident's cgroup already holds this process, so we resume our
+        // pre-verdict SIGSTOP. In pid-only mode nothing but that SIGSTOP holds it, so resuming
+        // it would let a second process run unjudged (the gap): freeze it on its own pid under
+        // the same incident instead, and record it so thaw/kill/stop_unit and tamper re-assert
+        // cover every held pid. Only a process in the same recorded group (window root) reaches
+        // here, which is what the incident is allowed to absorb.
+        // `adopt`: this is a pid-only incident with room for another process. `already`: this
+        // pid is one the incident already holds (a duplicate candidate, or one kept past the
+        // cap) — it stays SIGSTOP'd and must never be resumed. `live_held` (not the ever-growing
+        // member list) feeds the cap, so exited siblings free their slot.
+        let (adopt, already) = match self.trees.lock().unwrap().get(&c.window.root) {
+            Some(Tree::Open(i)) if i.id == inc && i.pid_hold() => {
+                let already = i.held_pid(c.target.pid, c.target.start);
+                (
+                    i.live_held() < Self::MAX_HELD_PER_INCIDENT || already,
+                    already,
+                )
+            }
+            _ => (false, false),
+        };
+        // Take the pre-verdict hold off the books FIRST (keeping the SIGSTOP), so the 1-second
+        // hold-expiry tick can't SIGCONT this pid in the gap while we adopt it.
+        let was_held = self.unhold(c.target.pid, false, "adopting into the incident");
+        // Resume our pre-verdict stop unless the incident holds (or now adopts) this pid.
+        let mut resume = !adopt;
+        if adopt && !already {
+            match self.hold_sibling(c, inc) {
+                Ok(()) => {
+                    if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root)
+                        && i.id == inc
+                    {
+                        i.absorb_pid(c.target.pid, c.target.start);
+                    }
+                }
+                Err(gone) => {
+                    // The incident vanished from the executor (a verdict landed first): drop the
+                    // stale tree entry so the next process in this group opens a fresh incident.
+                    if gone {
+                        let mut trees = self.trees.lock().unwrap();
+                        if matches!(trees.get(&c.window.root), Some(Tree::Open(i)) if i.id == inc) {
+                            trees.remove(&c.window.root);
+                        }
+                    }
+                    resume = true;
+                }
+            }
+        }
+        // Unit mode (the cgroup holds it), the cap was hit for a NEW pid, or the per-pid hold was
+        // refused: resume our pre-verdict stop if we had one, so nothing is left stopped with
+        // nothing to thaw it. A pid the incident already holds is never resumed here.
+        if resume && was_held {
+            signal(c.target.pid, libc::SIGCONT);
+        }
         if self.print {
             println!(
                 "related rule={} pid={} incident={inc}",
@@ -2770,6 +2923,86 @@ mod tests {
 
         assert_eq!(related(&out), 1);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A pid-only candidate (no unit) whose tree key is `root`.
+    fn pid_candidate(pid: u32, root: &str, start: Option<u64>) -> Candidate {
+        let mut c = candidate(pid);
+        c.target.comm = "sleep".into();
+        c.target.unit = None;
+        c.target.start = start;
+        c.window.root = root.into();
+        c
+    }
+
+    /// A pid-only incident that holds the primary must hold a later related process on ITS OWN
+    /// pid — not resume it — and a thaw of the incident must then resume every held pid. On the
+    /// unfixed daemon the sibling was resumed (left running, unjudged); this asserts it is held.
+    #[test]
+    fn a_related_process_in_pid_mode_is_held_then_thawed_with_the_incident() {
+        let mut primary = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut sibling = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (pp, sp) = (primary.id(), sibling.id());
+        let pstart = crate::enrich::proc_start(pp);
+        let sstart = crate::enrich::proc_start(sp);
+        let out = out();
+        let root = "pid:1234";
+        let ptarget = Target {
+            pid: Some(pp as i32),
+            comm: Some("sleep".into()),
+            unit: None,
+            start: pstart,
+        };
+        // Freeze the primary in the shared executor, then open its pid-only incident.
+        out.contain
+            .lock()
+            .unwrap()
+            .freeze("inc-sib", &ptarget)
+            .unwrap();
+        out.open(root, "inc-sib", &ptarget, true);
+
+        // A related process arrives: absorbed, and held on its own pid.
+        assert!(out.enter(pid_candidate(sp, root, sstart)).is_none());
+        assert_eq!(related(&out), 1);
+        // SIGSTOP delivery is asynchronous: wait briefly for the stop to land.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stopped(sp) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            stopped(sp),
+            "the related process must be held, not left running"
+        );
+        // Recorded on the incident so tamper re-assert covers it.
+        match out.trees.lock().unwrap().get(root) {
+            Some(Tree::Open(i)) => assert!(
+                matches!(&i.held, Held::Pid(pids) if pids.iter().any(|(p, _)| *p == sp)),
+                "sibling pid not recorded on the incident",
+            ),
+            _ => panic!("incident gone"),
+        }
+
+        // Thawing the incident resumes both held pids.
+        out.contain
+            .lock()
+            .unwrap()
+            .act("inc-sib", nyren_uplink::Verdict::Thaw, None)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (stopped(pp) || stopped(sp)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!stopped(pp) && !stopped(sp), "thaw must resume both pids");
+        let _ = primary.kill();
+        let _ = sibling.kill();
+        let _ = primary.wait();
+        let _ = sibling.wait();
     }
 
     /// A held unit whose freeze someone wrote back to 0 is re-frozen on the second tick that

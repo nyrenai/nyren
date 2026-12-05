@@ -12,7 +12,7 @@ Enriched kernel events, per-tree windows, the prefilter and the SLM verdict.
 { "model_path": "/var/lib/nyren/model.gguf", "threshold": 0.9, "n_ctx": 4096, "summary_tokens": 80 }
 ```
 
-The installer's default model is [Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF). The default threshold comes from the model's file name (`decide::model_threshold`): 0.967 for a name starting with `nyren-1`, 0.9 (`DEFAULT_MODEL_THRESHOLD`) for any other. Other models may need their own threshold through `--threshold`, set for their score range. Weights are not in this repository: the installer downloads them from the publisher, and the VM image (`packaging/image.sh`) ships the default model with its licence.
+The installer's default model is [Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF). nyrend picks the default threshold by the model's file name (`decide::model_threshold`; a `JudgeConfig` built directly defaults to 0.9): 0.967 for a name starting with `nyren-1`, 0.9 (`DEFAULT_MODEL_THRESHOLD`) for any other. Other models may need their own threshold through `--threshold`, set for their score range. Weights are not in this repository: the installer downloads them from the publisher, and the VM image (`packaging/image.sh`) ships the default model with its licence.
 
 `StubJudge` returns a fixed probability, for tests and hosts without a model.
 

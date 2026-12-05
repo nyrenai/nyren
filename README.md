@@ -31,12 +31,17 @@ This installs the release the installer is pinned to (`NYREN_RELEASE=<tag>` pick
 By hand, from a [release](https://github.com/nyrenai/nyren/releases) (`<tag>` is its tag; the installer, unit and profiles come from the same tag as the binary):
 
 ```sh
-git clone --branch <tag> https://github.com/nyrenai/nyren.git
-cd nyren/packaging
-r=https://github.com/nyrenai/nyren/releases/download/<tag>
-curl -fsSLO $r/nyrend
-curl -fsSLO $r/SHA256SUMS
-sha256sum -c SHA256SUMS && chmod +x nyrend && sudo ./install.sh --profile strict --licence <key>
+(
+  set -e
+  git clone --branch <tag> https://github.com/nyrenai/nyren.git
+  cd nyren/packaging
+  r=https://github.com/nyrenai/nyren/releases/download/<tag>
+  curl -fsSLO $r/nyrend
+  curl -fsSLO $r/SHA256SUMS
+  sha256sum -c SHA256SUMS
+  chmod +x nyrend
+  sudo ./install.sh --profile strict --licence <key>
+)
 ```
 
 `install.sh` copies nyrend to `/usr/local/bin`, writes `/etc/nyren/` (the profile, `nyrend.env`, the licence key in `licence.env`, mode 0600), installs the model under `/var/lib/nyren` and enables `nyrend.service`. A model and a control plane can follow as arguments: `sudo ./install.sh [--model-sha256 <hex>] <model path or URL> <host:port | wss://host/path>`. A model given this way replaces the installed one; without one, a re-run keeps it. A re-run also installs the profile again and removes `--dry-run` from `NYREND_ARGS`. `/etc/nyren/nyrend.env` defaults to `NYREN_CONTROL_PLANE=wss://control-plane.nyren.ai/v1/uplink`; set another address and `systemctl restart nyrend` to report elsewhere.
@@ -45,16 +50,16 @@ sha256sum -c SHA256SUMS && chmod +x nyrend && sudo ./install.sh --profile strict
 
 ## What leaves the VM
 
-Raw kernel events stay on the VM. nyrend dials out to its control plane (over TLS for `wss://`, in plain text for `host:port`); nothing listens on the VM. Every connection and message carries the machine ID (`/etc/machine-id`), and the licence key is sent with each connection. nyrend sends:
+Raw kernel events stay on the VM. nyrend dials out to its control plane (over TLS for `wss://`, in plain text for `host:port`); nothing listens on the VM. Every connection and message carries the machine ID (`/etc/machine-id`), and the licence key is sent with each connection (in the WebSocket upgrade, or in the licence check over TCP). nyrend sends:
 
-- heartbeats (version, protection state, counters, the model's file name), per-second event counts with a prefilter score, and an hourly licence check;
+- heartbeats (version, protection state, counters, the model's file name), per-second event counts with a prefilter score, and an hourly licence check (also with the licence gate off);
 - incidents: what was flagged and why, the processes involved with their command lines, the files they touched and the network addresses they reached, and what was frozen;
 - for the false-positive check after a freeze: the incident's event window and history, its processes, unit file and touched files, the host profile and, for a rule freeze, the rule's text;
 - while an incident is open, answers to read-only evidence questions about it: file metadata and contents, processes and the incident's event history, limited to what the profile allows.
 
 Command lines are sent as the sensor saw them; only the values of some secret-looking flags (`--password`, `--token`, …) are masked. File contents and evidence answers pass a compiled-in deny-list (secrets, credentials, the daemon's own state), and text matching known secret formats (private keys, common API tokens, URL passwords) is replaced; other secrets in that text are not recognised.
 
-In the host profile, `fp_check = "off"` stops the false-positive check and `[evidence] access = "off"` stops the evidence answers; incidents are still reported. `[fp_check] via = "gateway"` sends the false-positive check, with the licence key, to nyren's LLM gateway instead of the control plane. Without a control plane address nothing is sent. The protocol is in [`crates/nyren-proto`](crates/nyren-proto/README.md).
+In the host profile, `fp_check = "off"` stops the false-positive check and `[evidence] access = "off"` stops the evidence answers (each question gets an `off` reply). Neither stops incident reports, which carry command lines, file paths and network addresses; with `access = "off"`, an enabled false-positive check still sends the event window, processes and host profile. `[fp_check] via = "gateway"` sends the false-positive check, with the licence key, to nyren's LLM gateway instead of the control plane. Without a control plane address nothing is sent. The protocol is in [`crates/nyren-proto`](crates/nyren-proto/README.md).
 
 ## Decision modes and profiles
 
@@ -67,11 +72,11 @@ In the host profile, `fp_check = "off"` stops the false-positive check and `[evi
 
 The host guards (a write to `/etc/ld.so.preload`, the reverse-shell shape, daemon tamper) freeze in every mode. Rule packs (`rule_packs`, default `["base"]`) add named rules: `persistence`, `credential-access`, `download-exec`, `web-shell` ([`crates/nyren-detect`](crates/nyren-detect/README.md)). `--dry-run` in `NYREND_ARGS` reports without freezing.
 
-The host profile names what the host runs on purpose, so it is not escalated; protected core units (sshd, systemd, the container runtime, nyrend) are never frozen, whatever the verdict. [`packaging/profiles`](packaging/profiles) holds `strict` (the default), `boat` (for Boat cloud sandboxes; `install.sh` picks it there on its own) and `rules-only-wide` (`rules-only` with every rule pack on). The one-line installer fetches `strict` and `boat`; install `rules-only-wide` by hand.
+The host profile names what the host runs on purpose, so it is not escalated; protected core units (sshd, systemd, the container runtime, nyrend) are not frozen on a model verdict. [`packaging/profiles`](packaging/profiles) holds `strict` (the default), `boat` (for Boat cloud sandboxes; `install.sh` picks it there on its own) and `rules-only-wide` (`rules-only` with every rule pack on). The one-line installer fetches `strict` and `boat`; install `rules-only-wide` by hand.
 
 **The model.** nyrend runs one GGUF model on the CPU through llama.cpp (`NYREN_MODEL`). The default is [IBM Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF) (Apache-2.0), downloaded from its publisher at a pinned commit and checked against its sha256; the weights are not in this repository. Other GGUF models that llama.cpp loads can be used, if their tokenizer tells the words `malicious` and `benign` apart. The default threshold comes from the model's file name, which the installer keeps: 0.967 for a name starting with `nyren-1`, 0.9 for any other; `--threshold` in `NYREND_ARGS` sets another. If the model is missing or does not load, nyrend logs an error and keeps running with rules and guards.
 
-**Licence gate.** With a control plane, a host stops detecting and freezing and releases self-protection only after three invalid answers at least an hour apart, and only once 72 hours have passed since its last valid answer (or its first start); what is already frozen stays frozen. `--no-licence-gate`, or `licence_gate = false` in the profile, turns the gate off for self-hosted setups: detection and freezing then never depend on the licence.
+**Licence gate.** With a control plane, a host stops detecting and freezing and releases self-protection only after three consecutive invalid answers at least an hour apart (a valid answer starts the count again), and only once 72 hours have passed since its last valid answer (or its first start); what is already frozen stays frozen. `--no-licence-gate`, or `licence_gate = false` in the profile, turns the gate off for self-hosted setups: detection and freezing then never depend on the licence.
 
 ## Build from source
 

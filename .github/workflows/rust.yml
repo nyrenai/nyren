@@ -29,3 +29,15 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  installer:
+    name: install.sh
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Shellcheck
+        run: shellcheck -S warning packaging/install.sh packaging/install-test.sh
+
+      - name: Test
+        run: docker run --rm -e NYREN_INSTALL_TEST=1 -v "$PWD:/src:ro" ubuntu:24.04 bash /src/packaging/install-test.sh

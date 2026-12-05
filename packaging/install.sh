@@ -42,8 +42,8 @@ fi
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
 switch=
 if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
-  install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
   trap 'rm -f /run/nyren/disable-enforce' EXIT
+  install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
 fi
 install -d -m 0755 /etc/nyren /var/lib/nyren
 if [ -n "$licence" ]; then

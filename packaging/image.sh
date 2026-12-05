@@ -6,7 +6,14 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 git_sha=${GIT_SHA:-$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)}
 base_url=${BASE_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}
-model_url=${MODEL_URL:-https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf}
+# The default model is install.sh's; MODEL_URL (and MODEL_SHA256 to check it) picks another.
+model_url=${MODEL_URL:-$(sed -n 's/^default_model=//p' "$root/packaging/install.sh")}
+model_sha256=${MODEL_SHA256:-}
+[ -n "${MODEL_URL:-}" ] || model_sha256=$(sed -n 's/^default_model_sha256=//p' "$root/packaging/install.sh")
+[ -n "$model_url" ] && { [ -n "${MODEL_URL:-}" ] || [ -n "$model_sha256" ]; } || { echo "image.sh: no default model or checksum in install.sh" >&2; exit 1; }
+model_name=${model_url%%[?#]*}
+model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
+case "$model_name" in ''|.*) model_name=model.gguf ;; esac
 license_url=https://www.apache.org/licenses/LICENSE-2.0.txt
 lsm=lockdown,capability,landlock,yama,apparmor,bpf
 name=nyren-ubuntu-24.04-amd64
@@ -25,11 +32,19 @@ mkdir -p "$cache" "$out"
 rm -rf "$stage" && mkdir -p "$stage"
 
 [ -s "$cache/base.img" ] || { curl -fsSL -o "$cache/base.img.part" "$base_url"; mv "$cache/base.img.part" "$cache/base.img"; }
-[ -s "$cache/model.gguf" ] || { curl -fsSL -o "$cache/model.gguf.part" "$model_url"; mv "$cache/model.gguf.part" "$cache/model.gguf"; }
+model_cache=$cache/model-$(printf '%s' "$model_url" | sha256sum | cut -c1-16)
+mkdir -p "$model_cache"
+if [ ! -s "$model_cache/$model_name" ]; then
+  curl -fsSL -o "$model_cache/$model_name.part" "$model_url"
+  [ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name.part" | sha256sum -c --quiet
+  mv "$model_cache/$model_name.part" "$model_cache/$model_name"
+fi
+[ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name" | sha256sum -c --quiet
 [ -s "$cache/LICENSE-2.0.txt" ] || curl -fsSL -o "$cache/LICENSE-2.0.txt" "$license_url"
 
 cp -r "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/profiles" "$stage/"
-cp "$cache/model.gguf" "$stage/model.gguf"
+mkdir "$stage/model"
+cp "$model_cache/$model_name" "$stage/model/$model_name"
 {
   echo "Granite 4.0 350M (Q4_K_M GGUF) by IBM, licensed under the Apache License 2.0 (LICENSE.granite)."
   echo "Source: $model_url"
@@ -46,7 +61,7 @@ qemu-img resize "$work" 4G
 sudo LIBGUESTFS_BACKEND=direct virt-customize -a "$work" --no-network \
   --copy-in "$stage:/tmp" \
   --run-command 'growpart /dev/sda 1 && resize2fs /dev/sda1' \
-  --run-command 'NYREN_NO_START=1 /tmp/image-stage/install.sh /tmp/image-stage/model.gguf' \
+  --run-command "NYREN_NO_START=1 /tmp/image-stage/install.sh /tmp/image-stage/model/$model_name" \
   --run-command 'install -m 0644 /tmp/image-stage/LICENSE.granite /tmp/image-stage/NOTICE.granite /var/lib/nyren/' \
   --run-command 'install -m 0644 /tmp/image-stage/99-nyren-lsm.cfg /etc/default/grub.d/99-nyren-lsm.cfg && update-grub' \
   --run-command 'rm -rf /tmp/image-stage' \

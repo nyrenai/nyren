@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Install nyrend on Ubuntu 24.04 and start it. Idempotent.
-# usage: sudo ./install.sh [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [model path or URL] [control plane host:port | wss://host/path]
+# usage: sudo ./install.sh [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
 # --licence (or --license) writes the key to /etc/nyren/licence.env (0600); a re-run without it keeps that file.
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).
 # --self-protect turns on BPF-LSM self-protection (--enforce) and adds bpf to the kernel's LSM list.
 # The model defaults to Granite 4.0 350M Q4_K_M, downloaded from the vendor when no model is installed yet.
-# A model given here always replaces the installed one.
+# A model given here always replaces the installed one; --model-sha256 <hex> checks it first.
+# The model keeps its file name under /var/lib/nyren (nyrend picks its default threshold by that name)
+# and NYREN_MODEL in /etc/nyren/nyrend.env points at it.
 # Set NYREN_NO_START=1 to enable the unit without starting it (image builds).
 set -euo pipefail
 
@@ -18,11 +20,13 @@ profile=strict
 profile_given=
 self_protect=
 licence=
+model_sha256=
 while [ $# -gt 0 ]; do
   case "$1" in
     --profile) [ $# -ge 2 ] || die "--profile needs a name"; profile=$2; profile_given=1; shift 2 ;;
     --self-protect) self_protect=1; shift ;;
     --licence|--license) [ $# -ge 2 ] || die "$1 needs a key"; licence=$2; shift 2 ;;
+    --model-sha256) [ $# -ge 2 ] || die "--model-sha256 needs a checksum"; model_sha256=$2; shift 2 ;;
     -?*) die "unknown option $1" ;;
     *) break ;;
   esac
@@ -31,9 +35,11 @@ done
 for arg in "$@"; do
   case "$arg" in -?*) die "options go before the model and the control plane: $arg" ;; esac
 done
-default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf
+default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q4_K_M.gguf
+default_model_sha256=771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52
 model=${1:-}
 control_plane=${2:-}
+[ -z "$model_sha256" ] || [ -n "$model" ] || die "--model-sha256 checks a model given after it"
 
 if [ -z "$profile_given" ] && systemctl cat ascii-agent.service >/dev/null 2>&1; then
   profile=boat
@@ -45,8 +51,13 @@ case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
 # A running nyrend freezes whoever writes its files and, with --enforce, refuses the stop signal,
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
 switch=
+part=
+cleanup() {
+  [ -z "$part" ] || rm -f "$part"
+  [ -z "$switch" ] || rm -f /run/nyren/disable-enforce
+}
+trap cleanup EXIT
 if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
-  trap '[ -z "$switch" ] || rm -f /run/nyren/disable-enforce' EXIT
   install -d /run/nyren && switch=1 && touch /run/nyren/disable-enforce && sleep 2
 fi
 install -d -m 0755 /etc/nyren /var/lib/nyren
@@ -58,24 +69,47 @@ fi
 install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
 install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 
-if [ -z "$model" ] && [ ! -s /var/lib/nyren/model.gguf ]; then
-  model=$default_model
-fi
-case "$model" in
-  '') ;;
-  http://*|https://*)
-    curl -fsSL -o /var/lib/nyren/model.gguf.part "$model"
-    if [ "$(head -c 4 /var/lib/nyren/model.gguf.part)" != GGUF ]; then
-      rm -f /var/lib/nyren/model.gguf.part
-      echo "install.sh: $model is not a GGUF file, model not replaced" >&2
-      exit 1
-    fi
-    mv /var/lib/nyren/model.gguf.part /var/lib/nyren/model.gguf
-    ;;
-  *) install -m 0644 "$model" /var/lib/nyren/model.gguf ;;
-esac
-
 [ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
+installed=$(sed -n 's/^NYREN_MODEL=[[:space:]]*//p' /etc/nyren/nyrend.env | tail -n 1 | sed 's/[[:space:]]*$//')
+installed=${installed#[\"\']}
+installed=${installed%[\"\']}
+if [ -z "$model" ] && { [ -z "$installed" ] || [ ! -s "$installed" ]; }; then
+  model=$default_model
+  model_sha256=$default_model_sha256
+fi
+if [ -n "$model" ]; then
+  name=$model
+  case "$model" in http://*|https://*) name=${name%%[?#]*} ;; esac
+  name=${name##*/}
+  name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' _)
+  case "$name" in ''|.*) name=model.gguf ;; *.gguf) ;; *) name=$name.gguf ;; esac
+  dest=/var/lib/nyren/$name
+  part=$(mktemp /var/lib/nyren/.model.XXXXXX)
+  case "$model" in
+    http://*|https://*) curl -fsSL -o "$part" "$model" ;;
+    *) cp "$model" "$part" ;;
+  esac
+  if [ -n "$model_sha256" ] && ! echo "$model_sha256  $part" | sha256sum -c --status; then
+    echo "install.sh: $model does not match sha256 $model_sha256, model not installed" >&2
+    exit 1
+  fi
+  if [ "$(head -c 4 "$part")" != GGUF ]; then
+    echo "install.sh: $model is not a GGUF file, model not installed" >&2
+    exit 1
+  fi
+  chmod 0644 "$part"
+  mv "$part" "$dest"
+  part=
+  if grep -q '^NYREN_MODEL=' /etc/nyren/nyrend.env; then
+    sed -i "s|^NYREN_MODEL=.*|NYREN_MODEL=$dest|" /etc/nyren/nyrend.env
+  else
+    echo "NYREN_MODEL=$dest" >> /etc/nyren/nyrend.env
+  fi
+  if [ "$(dirname "$installed")" = /var/lib/nyren ] && [ -f "$installed" ] && [ ! "$installed" -ef "$dest" ]; then
+    rm -f "$installed"
+  fi
+fi
+
 # Without an address, an existing file is left as it is.
 if [ -n "$control_plane" ]; then
   if grep -q "^NYREN_CONTROL_PLANE=" /etc/nyren/nyrend.env; then

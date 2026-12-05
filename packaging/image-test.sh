@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # First-boot test of an image from image.sh under QEMU/KVM: a cloud-init seed adds a test user,
 # then over ssh check nyrend is active and its hooks attached.
-# usage: packaging/image-test.sh dist/image/<name>.qcow2
+# usage: [NYREN_LLAMA=0] packaging/image-test.sh dist/image/<name>.qcow2
 set -euo pipefail
 
 image=$(readlink -f "$1")
@@ -39,4 +39,10 @@ ssh_vm 'set -x; cloud-init status --wait; cat /proc/cmdline; cat /sys/kernel/sec
   ls -l /var/lib/nyren; sleep 5; systemctl is-active nyrend; sudo journalctl -b -u nyrend --no-pager | grep -E "systemd\\[|nyrend: " | head -n 60' | tee "$work/result.txt"
 grep -qx active "$work/result.txt"
 grep -q attached "$work/result.txt"
+# An image built with NYREN_LLAMA=0 has no model runtime; any other must load its model.
+if [ "${NYREN_LLAMA:-1}" = 0 ]; then
+  grep -q "built without the llama feature" "$work/result.txt"
+else
+  grep -q "nyrend: model .* loaded" "$work/result.txt"
+fi
 echo "image-test: first boot OK"

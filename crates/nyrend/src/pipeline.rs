@@ -2966,6 +2966,16 @@ mod tests {
             .freeze("inc-sib", &ptarget)
             .unwrap();
         out.open(root, "inc-sib", &ptarget, true);
+        // SIGSTOP delivery is asynchronous: wait for the primary to actually be stopped, so the
+        // incident reads as live (frozen) when the related process arrives.
+        let deadline0 = std::time::Instant::now() + Duration::from_secs(2);
+        while !stopped(pp) && std::time::Instant::now() < deadline0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            stopped(pp),
+            "primary must be stopped before the sibling arrives"
+        );
 
         // A related process arrives: absorbed, and held on its own pid.
         assert!(out.enter(pid_candidate(sp, root, sstart)).is_none());

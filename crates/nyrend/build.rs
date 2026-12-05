@@ -7,17 +7,27 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let ebpf = manifest.join("../nyren-ebpf");
     let common = manifest.join("../nyren-common");
+    let toolchain_file = ebpf.join("rust-toolchain.toml");
     for path in [
         ebpf.join("src"),
         ebpf.join("Cargo.toml"),
+        toolchain_file.clone(),
         common.join("src"),
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    let toolchain = std::fs::read_to_string(&toolchain_file)
+        .expect("read nyren-ebpf/rust-toolchain.toml")
+        .lines()
+        .find_map(|l| {
+            let (key, value) = l.split_once('=')?;
+            (key.trim() == "channel").then(|| value.trim().trim_matches('"').to_owned())
+        })
+        .expect("channel in nyren-ebpf/rust-toolchain.toml");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target_dir = out.join("ebpf-target");
     let status = Command::new("rustup")
-        .args(["run", "nightly", "cargo", "build", "--release"])
+        .args(["run", &toolchain, "cargo", "build", "--release"])
         .args(["--target", "bpfel-unknown-none", "-Z", "build-std=core"])
         .arg("--target-dir")
         .arg(&target_dir)

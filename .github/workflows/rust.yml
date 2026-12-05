@@ -29,3 +29,21 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  release-build:
+    name: release build (bpf, llama)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build as the Release workflow does
+        run: packaging/build.sh
+
+      - name: Clippy with the release features
+        run: cargo clippy --release -p nyrend --features bpf,llama --target x86_64-unknown-linux-gnu --all-targets -- -D warnings

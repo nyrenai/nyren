@@ -25,9 +25,12 @@ if ! command -v musl-gcc >/dev/null || ! command -v cmake >/dev/null || ! comman
   sudo apt-get install -y -qq build-essential musl-tools zstd cmake clang libclang-dev
 fi
 rustup target add "$target"
-rustup toolchain install nightly --profile minimal --component rust-src
-if ! command -v bpf-linker >/dev/null; then
-  curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+# The kernel programs build with the nightly named in crates/nyren-ebpf/rust-toolchain.toml.
+nightly=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/crates/nyren-ebpf/rust-toolchain.toml")
+rustup toolchain install "$nightly" --profile minimal --component rust-src
+bpf_linker=0.13.0
+if ! bpf-linker --version 2>/dev/null | grep -qw "$bpf_linker"; then
+  curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
     | zstd -d | tar -x -C "$CARGO_HOME/bin"
 fi
 

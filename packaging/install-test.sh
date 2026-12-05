@@ -5,7 +5,7 @@
 # usage: docker run --rm -e NYREN_INSTALL_TEST=1 -v "$PWD:/src:ro" ubuntu:24.04 bash /src/packaging/install-test.sh
 set -euo pipefail
 
-[ "${NYREN_INSTALL_TEST:-}" = 1 ] && [ "$(id -u)" = 0 ] || {
+[ "${NYREN_INSTALL_TEST:-}" = 1 ] && [ "$(id -u)" = 0 ] && [ -f /.dockerenv ] || {
   echo "install-test.sh: run as root in a throwaway container with NYREN_INSTALL_TEST=1 (see the usage line)" >&2
   exit 2
 }
@@ -22,11 +22,11 @@ echo local-model > "$work/local.gguf"
 default_model=$(sed -n 's/^default_model=//p' "$src/install.sh")
 
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$stubs/$1"; chmod +x "$stubs/$1"; }
-stub pgrep 'exit 1'
+stub pgrep '[ -n "${STUB_RUNNING:-}" ]'
 stub update-grub 'echo "update-grub $*" >> "$LOG"'
 stub systemctl '[ "$1 $2" = "cat ascii-agent.service" ] && { [ -n "${STUB_BOAT:-}" ]; exit; }; echo "systemctl $*" >> "$LOG"'
-# curl -fsSL -o <file> <url>: the file gets the URL as its content.
-stub curl 'echo "curl $*" >> "$LOG"; printf "%s\n" "$4" > "$3"'
+# curl -fsSL -o <file> <url>: the file gets GGUF and the URL as its content, or an HTML page for a URL with "login".
+stub curl 'echo "curl $*" >> "$LOG"; case "$4" in *login*) echo "<html>" > "$3" ;; *) printf "GGUF%s\n" "$4" > "$3" ;; esac'
 
 fail=0
 ok() { echo "ok - $1"; }
@@ -90,22 +90,28 @@ check "unknown profile: installs nothing" '[ ! -e /usr/local/bin/nyrend ] && [ !
 clean
 run --
 check "first install: downloads the default model" 'grep -qF "curl -fsSL -o /var/lib/nyren/model.gguf.part $default_model" "$log"'
-check "first install: model in place" '[ "$(cat /var/lib/nyren/model.gguf)" = "$default_model" ]'
+check "first install: model in place" '[ "$(cat /var/lib/nyren/model.gguf)" = "GGUF$default_model" ]'
 run --
 check "re-run without a model: no download" '! grep -q "^curl" "$log"'
 run -- https://example.com/other.gguf
 check "re-run with another model URL: downloads it" 'grep -qF "https://example.com/other.gguf" "$log"'
-check "re-run with another model URL: replaces the model" '[ "$(cat /var/lib/nyren/model.gguf)" = https://example.com/other.gguf ]'
+check "re-run with another model URL: replaces the model" '[ "$(cat /var/lib/nyren/model.gguf)" = GGUFhttps://example.com/other.gguf ]'
 run --
-check "re-run without a model keeps the replaced one" '[ "$(cat /var/lib/nyren/model.gguf)" = https://example.com/other.gguf ]'
+check "re-run without a model keeps the replaced one" '[ "$(cat /var/lib/nyren/model.gguf)" = GGUFhttps://example.com/other.gguf ]'
+run -- https://example.com/login.gguf
+check "a URL that serves no GGUF: fails" '[ "$code" != 0 ] && grep -q "is not a GGUF file" <<< "$out"'
+check "a URL that serves no GGUF: keeps the model" '[ "$(cat /var/lib/nyren/model.gguf)" = GGUFhttps://example.com/other.gguf ] && [ ! -e /var/lib/nyren/model.gguf.part ]'
+rm -rf /run/nyren
+run STUB_RUNNING=1 -- https://example.com/login.gguf
+check "a failed run on a running host lifts its kill switch" '[ "$code" != 0 ] && [ ! -e /run/nyren/disable-enforce ]'
 run -- "$work/local.gguf"
 check "re-run with a local model: replaces the model" '[ "$(cat /var/lib/nyren/model.gguf)" = local-model ]'
 
 clean
 mkdir -p /etc/nyren
 printf 'NYREN_CONTROL_PLANE=old:1\nNYREN_GATEWAY=old:1\nNYREN_MODEL=/var/lib/nyren/model.gguf\nNYREND_ARGS= --dry-run\n' > /etc/nyren/nyrend.env
-run -- "$work/local.gguf" wss://cp.example.com/v1/uplink
-check "control plane: set" 'grep -qx "NYREN_CONTROL_PLANE=wss://cp.example.com/v1/uplink" /etc/nyren/nyrend.env'
+run -- "$work/local.gguf" 'wss://cp.example.com/v1/uplink?a=1&b=2'
+check "control plane: set" 'grep -qxF "NYREN_CONTROL_PLANE=wss://cp.example.com/v1/uplink?a=1&b=2" /etc/nyren/nyrend.env'
 check "control plane: old NYREN_GATEWAY line removed" '! grep -q "^NYREN_GATEWAY=" /etc/nyren/nyrend.env'
 check "control plane: --dry-run dropped" 'grep -qx "NYREND_ARGS=" /etc/nyren/nyrend.env'
 

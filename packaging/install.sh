@@ -43,6 +43,7 @@ fi
 switch=
 if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
   install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
+  trap 'rm -f /run/nyren/disable-enforce' EXIT
 fi
 install -d -m 0755 /etc/nyren /var/lib/nyren
 if [ -n "$licence" ]; then
@@ -60,6 +61,11 @@ case "$model" in
   '') ;;
   http://*|https://*)
     curl -fsSL -o /var/lib/nyren/model.gguf.part "$model"
+    if [ "$(head -c 4 /var/lib/nyren/model.gguf.part)" != GGUF ]; then
+      rm -f /var/lib/nyren/model.gguf.part
+      echo "install.sh: $model is not a GGUF file, model not replaced" >&2
+      exit 1
+    fi
     mv /var/lib/nyren/model.gguf.part /var/lib/nyren/model.gguf
     ;;
   *) install -m 0644 "$model" /var/lib/nyren/model.gguf ;;
@@ -69,7 +75,8 @@ esac
 # Without an address, an existing file is left as it is.
 if [ -n "$control_plane" ]; then
   if grep -q "^NYREN_CONTROL_PLANE=" /etc/nyren/nyrend.env; then
-    sed -i "s|^NYREN_CONTROL_PLANE=.*|NYREN_CONTROL_PLANE=$control_plane|" /etc/nyren/nyrend.env
+    esc=$(printf '%s' "$control_plane" | sed 's/[\\|&]/\\&/g')
+    sed -i "s|^NYREN_CONTROL_PLANE=.*|NYREN_CONTROL_PLANE=$esc|" /etc/nyren/nyrend.env
   else
     echo "NYREN_CONTROL_PLANE=$control_plane" >> /etc/nyren/nyrend.env
   fi

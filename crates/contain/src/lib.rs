@@ -400,7 +400,9 @@ struct Held<H> {
     /// Pid-only mode ONLY (`target.unit` is `None`): sibling processes of the same incident,
     /// absorbed by [`Contain::hold_also`] while the incident was open, each verified and
     /// SIGSTOP'd like the primary. A verdict (thaw/kill/stop_unit) and staleness cover these
-    /// exactly as they cover the primary, so no absorbed process is left stopped for ever.
+    /// exactly as they cover the primary — within one run. (Like the primary, a held pid whose
+    /// record is lost on a daemon restart stays SIGSTOP'd until the kernel reaps it; persisted
+    /// held state / startup reconciliation is a separate, pre-existing gap.)
     /// A unit freeze leaves this empty: its cgroup already holds the whole tree.
     extra: Vec<(Target, H)>,
 }
@@ -466,7 +468,7 @@ impl<P: Pidfds> Contain<P> {
         {
             let h = self
                 .held
-                .get(incident)
+                .get_mut(incident)
                 .ok_or_else(|| format!("refused: incident {qi} not frozen by us"))?;
             // A unit freeze holds the sibling through its cgroup already; nothing to do.
             if h.target.unit.is_some() {
@@ -474,7 +476,17 @@ impl<P: Pidfds> Contain<P> {
                     "incident {qi} holds a unit; its cgroup already covers pid {pid}"
                 ));
             }
-            if h.target.pid == Some(pid) || h.extra.iter().any(|(e, _)| e.pid == Some(pid)) {
+            // Drop exited holds (and promote a survivor) FIRST, so a pid recycled after a
+            // sibling exited cannot match a dead entry and be skipped as "already held".
+            prune_dead(&self.pidfds, h);
+            if h.fd.is_none() && h.extra.is_empty() {
+                // Every held process of this incident is gone: treat it as no longer frozen,
+                // so the caller opens a fresh incident instead of attaching to a dead one.
+                return Err(format!("refused: incident {qi} not frozen by us"));
+            }
+            if (h.fd.is_some() && h.target.pid == Some(pid))
+                || h.extra.iter().any(|(e, _)| e.pid == Some(pid))
+            {
                 return Ok(format!("pid {pid} already held under incident {qi}"));
             }
         }
@@ -684,8 +696,14 @@ impl<P: Pidfds> Contain<P> {
         }
         if let Some(t) = target {
             check_target(t, &self.cfg)?;
-            let fits = (t.pid.is_none() || t.pid == h.target.pid)
-                && (t.comm.is_none() || t.comm == h.target.comm)
+            // A pid may name the primary or any absorbed sibling (a promotion by `stale` above
+            // can have moved a sibling into the primary slot, so an unchanged verdict that still
+            // names the original primary must keep fitting).
+            let pid_fits = t.pid.is_none()
+                || t.pid == h.target.pid
+                || h.extra.iter().any(|(e, _)| e.pid == t.pid);
+            let fits = pid_fits
+                && (t.comm.is_none() || t.comm == h.target.comm || !h.extra.is_empty())
                 && (t.unit.is_none() || t.unit == h.target.unit);
             if !fits {
                 return Err(format!("refused: target is not what incident {qi} froze"));
@@ -735,22 +753,21 @@ impl<P: Pidfds> Contain<P> {
                         "killed unit {qu} (cgroup.kill); pid exited: incident {qi}"
                     ));
                 }
-                // The primary and every absorbed sibling: kill them all, then wait for each to
-                // exit. SIGKILL first so none runs while another is still being signalled.
-                self.pidfds
-                    .send(fd, Signal::Kill)
-                    .map_err(|e| format!("SIGKILL failed: {e}"))?;
-                for (_, fd) in &h.extra {
-                    self.pidfds
-                        .send(fd, Signal::Kill)
-                        .map_err(|e| format!("SIGKILL failed: {e}"))?;
+                // The primary and every absorbed sibling: SIGKILL them all (best-effort — a
+                // send error means that one already exited, which is fine), then require each to
+                // be gone. Best-effort so one reaped sibling can't abort the loop and strand the
+                // rest; the record is kept (fail closed) only if some pid is still alive.
+                let held: Vec<&P::Handle> =
+                    std::iter::once(fd).chain(h.extra.iter().map(|(_, fd)| fd)).collect();
+                let n = held.len();
+                for fd in &held {
+                    let _ = self.pidfds.send(fd, Signal::Kill);
                 }
-                let held = std::iter::once(fd).chain(h.extra.iter().map(|(_, fd)| fd));
-                let n = h.extra.len() + 1;
-                for fd in held {
-                    if !self.pidfds.wait_exit(fd, KILL_WAIT).unwrap_or(false) {
-                        return Err("kill did not end pid within 2s; still held".into());
-                    }
+                if held
+                    .iter()
+                    .any(|fd| !self.pidfds.wait_exit(fd, KILL_WAIT).unwrap_or(false))
+                {
+                    return Err("kill did not end every held pid within 2s; still held".into());
                 }
                 self.held.remove(incident);
                 Ok(format!("killed {n} pid(s): incident {qi}"))

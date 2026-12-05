@@ -2091,6 +2091,20 @@ fn an_incident_is_stale_only_once_every_held_pid_is_gone() {
     fx.refused(|fx| fx.act(Verdict::Kill, "i1", None));
 }
 
+#[test]
+fn hold_also_on_a_drained_incident_is_refused() {
+    // Primary exited and no sibling is held: the incident is effectively gone, so adopting a
+    // new pid must be refused (the caller then opens a fresh incident) rather than attaching to
+    // a dead record — and a recycled pid must never match the dead primary as "already held".
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    fx.dead.borrow_mut().insert(500);
+    fx.proc(501, "xmrig", None);
+    let r = fx.refused(|fx| fx.hold_also("i1", pid_t(501, "xmrig")));
+    assert!(r.contains("not frozen by us"), "{r}");
+}
+
 // --- echoing hostile text ---
 
 #[test]

@@ -1094,9 +1094,11 @@ impl Out {
     }
 
     /// Ends a hold. `resume` sends SIGCONT; false leaves the stop to whoever froze it next.
-    fn unhold(&self, pid: u32, resume: bool, why: &str) {
+    /// Ends a pre-verdict hold; returns whether one was in effect. `resume` sends SIGCONT,
+    /// false leaves the stop to whoever froze it next.
+    fn unhold(&self, pid: u32, resume: bool, why: &str) -> bool {
         let Some(since) = self.holds.lock().unwrap().remove(&pid) else {
-            return;
+            return false;
         };
         if resume {
             signal(pid, libc::SIGCONT);
@@ -1105,6 +1107,7 @@ impl Out {
             "nyrend: hold pid {pid} ended after {} ms: {why}",
             since.elapsed().as_millis()
         );
+        true
     }
 
     /// Holds without a verdict in time are resumed: a stuck model never leaves anything paused.
@@ -1267,24 +1270,35 @@ impl Out {
         }
     }
 
+    /// At most this many pids held under one pid-only incident (the primary plus absorbed
+    /// siblings): a bound on fds and on the sequential wait a kill/stop_unit holds the executor
+    /// mutex for, so a flood of same-group processes cannot exhaust fds or stall other verdicts.
+    const MAX_HELD_PER_INCIDENT: usize = 256;
+
     /// Holds a related process on its own pid under a pid-only incident (SIGSTOP via the
-    /// shared executor, so the incident's thaw/kill/stop_unit reach it). True if it is now held.
-    fn hold_sibling(&self, c: &Candidate, inc: &str) -> bool {
+    /// shared executor, so the incident's thaw/kill/stop_unit reach it). Returns Ok(()) if it
+    /// is now held, or Err(gone) where `gone` is true when the incident is no longer in the
+    /// executor (so the tree entry is stale and should be dropped).
+    fn hold_sibling(&self, c: &Candidate, inc: &str) -> Result<(), bool> {
         // Always pid-only: the group it joins is contained per-process, whatever unit it names.
+        // Backfill the start time (a reused pid has another), so the executor and tamper
+        // re-assert bind to THIS process, not whatever later reuses its pid.
+        let start = c.target.start.or_else(|| crate::enrich::proc_start(c.target.pid));
         let target = Target {
             pid: Some(c.target.pid as i32),
             comm: Some(c.target.comm.clone()),
             unit: None,
-            start: c.target.start,
+            start,
         };
         match self.contain.lock().unwrap().hold_also(inc, &target) {
-            Ok(_) => true,
+            Ok(_) => Ok(()),
             Err(e) => {
+                let gone = e.contains("not frozen by us");
                 eprintln!(
                     "nyrend: related pid {} not held on its own pid ({e}); resuming it",
                     c.target.pid
                 );
-                false
+                Err(gone)
             }
         }
     }
@@ -1299,18 +1313,39 @@ impl Out {
         // here, which is what the incident is allowed to absorb.
         let pid_only = matches!(
             self.trees.lock().unwrap().get(&c.window.root),
-            Some(Tree::Open(i)) if i.id == inc && i.pid_hold()
+            Some(Tree::Open(i))
+                if i.id == inc && i.pid_hold() && i.members.len() < Self::MAX_HELD_PER_INCIDENT
         );
-        if pid_only && self.hold_sibling(c, inc) {
-            if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root)
-                && i.id == inc
-            {
-                i.absorb_pid(c.target.pid, c.target.start);
+        // Take the pre-verdict hold off the books FIRST (keeping the SIGSTOP), so the 1-second
+        // hold-expiry tick can't SIGCONT this pid in the gap while we adopt it.
+        let was_held = self.unhold(c.target.pid, false, "adopting into the incident");
+        let mut resume = !pid_only;
+        if pid_only {
+            match self.hold_sibling(c, inc) {
+                Ok(()) => {
+                    if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root)
+                        && i.id == inc
+                    {
+                        i.absorb_pid(c.target.pid, c.target.start);
+                    }
+                }
+                Err(gone) => {
+                    // The incident vanished from the executor (a verdict landed first): drop the
+                    // stale tree entry so the next process in this group opens a fresh incident.
+                    if gone {
+                        let mut trees = self.trees.lock().unwrap();
+                        if matches!(trees.get(&c.window.root), Some(Tree::Open(i)) if i.id == inc) {
+                            trees.remove(&c.window.root);
+                        }
+                    }
+                    resume = true;
+                }
             }
-            // Keep the SIGSTOP; drop only the pre-verdict hold so expire_holds never resumes it.
-            self.unhold(c.target.pid, false, "held on its own pid in the incident");
-        } else {
-            self.unhold(c.target.pid, true, "attached to an incident");
+        }
+        // Unit mode (the cgroup holds it) or the per-pid hold was refused: resume our pre-verdict
+        // stop if we had one, so nothing is left stopped with nothing to thaw it.
+        if resume && was_held {
+            signal(c.target.pid, libc::SIGCONT);
         }
         if self.print {
             println!(
@@ -2836,14 +2871,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Whether `pid` is currently stopped (`T`/`t` in `/proc/<pid>/stat`).
-    fn stopped(pid: u32) -> bool {
-        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-            s.rsplit_once(") ")
-                .is_some_and(|(_, rest)| rest.starts_with('T') || rest.starts_with('t'))
-        })
-    }
-
     /// A pid-only candidate (no unit) whose tree key is `root`.
     fn pid_candidate(pid: u32, root: &str, start: Option<u64>) -> Candidate {
         let mut c = candidate(pid);
@@ -2879,6 +2906,11 @@ mod tests {
         // A related process arrives: absorbed, and held on its own pid.
         assert!(out.enter(pid_candidate(sp, root, sstart)).is_none());
         assert_eq!(related(&out), 1);
+        // SIGSTOP delivery is asynchronous: wait briefly for the stop to land.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stopped(sp) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(stopped(sp), "the related process must be held, not left running");
         // Recorded on the incident so tamper re-assert covers it.
         match out.trees.lock().unwrap().get(root) {

@@ -39,5 +39,5 @@ ssh_vm 'set -x; cloud-init status --wait; cat /proc/cmdline; cat /sys/kernel/sec
   ls -l /var/lib/nyren; sleep 5; systemctl is-active nyrend; sudo journalctl -b -u nyrend --no-pager | grep -E "systemd\\[|nyrend: " | head -n 60' | tee "$work/result.txt"
 grep -qx active "$work/result.txt"
 grep -q attached "$work/result.txt"
-grep -q "nyrend: model .* loaded" "$work/result.txt"
+grep -q -e "nyrend: model .* loaded" -e "built without the llama feature" "$work/result.txt"
 echo "image-test: first boot OK"

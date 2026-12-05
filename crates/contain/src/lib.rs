@@ -464,7 +464,10 @@ impl<P: Pidfds> Contain<P> {
         }
         let qi = quote(incident, NAME_CHARS);
         let pid = t.pid.ok_or("refused: a sibling hold needs a pid")?;
-        let comm = t.comm.as_deref().ok_or("refused: a sibling hold needs a comm")?;
+        let comm = t
+            .comm
+            .as_deref()
+            .ok_or("refused: a sibling hold needs a comm")?;
         {
             let h = self
                 .held
@@ -696,14 +699,16 @@ impl<P: Pidfds> Contain<P> {
         }
         if let Some(t) = target {
             check_target(t, &self.cfg)?;
-            // A pid may name the primary or any absorbed sibling (a promotion by `stale` above
-            // can have moved a sibling into the primary slot, so an unchanged verdict that still
-            // names the original primary must keep fitting).
-            let pid_fits = t.pid.is_none()
-                || t.pid == h.target.pid
-                || h.extra.iter().any(|(e, _)| e.pid == t.pid);
-            let fits = pid_fits
-                && (t.comm.is_none() || t.comm == h.target.comm || !h.extra.is_empty())
+            // A pid or comm may name the primary or any absorbed sibling (a promotion by `stale`
+            // above can have moved a sibling into the primary slot). Each field, when given,
+            // must match one of the held targets; the unit is the primary's.
+            let held_pid =
+                |p: Option<i32>| p == h.target.pid || h.extra.iter().any(|(e, _)| e.pid == p);
+            let held_comm = |c: &Option<String>| {
+                *c == h.target.comm || h.extra.iter().any(|(e, _)| e.comm == *c)
+            };
+            let fits = (t.pid.is_none() || held_pid(t.pid))
+                && (t.comm.is_none() || held_comm(&t.comm))
                 && (t.unit.is_none() || t.unit == h.target.unit);
             if !fits {
                 return Err(format!("refused: target is not what incident {qi} froze"));
@@ -716,12 +721,12 @@ impl<P: Pidfds> Contain<P> {
                     write_knob(&knob(&self.cfg.cgroup_root, unit, "cgroup.freeze"), b"0")
                         .map_err(|e| format!("thaw failed: {e}"))?;
                 } else {
-                    let fd = h.fd.as_ref().ok_or("refused: no held pidfd")?;
-                    self.pidfds
-                        .send(fd, Signal::Cont)
-                        .map_err(|e| format!("SIGCONT failed: {e}"))?;
-                    // Resume every absorbed sibling too; a prune above dropped any that exited.
-                    for (_, fd) in &h.extra {
+                    // Resume the primary and every absorbed sibling, best-effort: a SIGCONT that
+                    // fails means that process exited (it is not stopped, so nothing to resume),
+                    // including a primary reaped after the stale check above. Not resuming the
+                    // rest because one is gone would strand them with no record left to thaw.
+                    h.fd.as_ref().ok_or("refused: no held pidfd")?;
+                    for fd in h.fd.iter().chain(h.extra.iter().map(|(_, fd)| fd)) {
                         let _ = self.pidfds.send(fd, Signal::Cont);
                     }
                 }
@@ -757,8 +762,9 @@ impl<P: Pidfds> Contain<P> {
                 // send error means that one already exited, which is fine), then require each to
                 // be gone. Best-effort so one reaped sibling can't abort the loop and strand the
                 // rest; the record is kept (fail closed) only if some pid is still alive.
-                let held: Vec<&P::Handle> =
-                    std::iter::once(fd).chain(h.extra.iter().map(|(_, fd)| fd)).collect();
+                let held: Vec<&P::Handle> = std::iter::once(fd)
+                    .chain(h.extra.iter().map(|(_, fd)| fd))
+                    .collect();
                 let n = held.len();
                 for fd in &held {
                     let _ = self.pidfds.send(fd, Signal::Kill);
@@ -767,7 +773,7 @@ impl<P: Pidfds> Contain<P> {
                     .iter()
                     .any(|fd| !self.pidfds.wait_exit(fd, KILL_WAIT).unwrap_or(false))
                 {
-                    return Err("kill did not end every held pid within 2s; still held".into());
+                    return Err("kill did not end pid within 2s; still held".into());
                 }
                 self.held.remove(incident);
                 Ok(format!("killed {n} pid(s): incident {qi}"))
@@ -914,10 +920,9 @@ fn prune_dead<P: Pidfds>(pidfds: &P, h: &mut Held<P::Handle>) {
     }
     h.extra
         .retain(|(_, fd)| pidfds.send(fd, Signal::Probe).is_ok());
-    let primary_gone = h
-        .fd
-        .as_ref()
-        .is_none_or(|fd| pidfds.send(fd, Signal::Probe).is_err());
+    let primary_gone =
+        h.fd.as_ref()
+            .is_none_or(|fd| pidfds.send(fd, Signal::Probe).is_err());
     if primary_gone {
         if h.extra.is_empty() {
             h.fd = None;

@@ -1980,8 +1980,14 @@ fn hold_also_freezes_a_sibling_and_thaw_resumes_both() {
     fx.proc(501, "xmrig", None);
     assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
     let r = fx.hold_also("i1", pid_t(501, "xmrig"));
-    assert!(r.as_ref().is_ok_and(|d| d.contains("held sibling")), "{r:?}");
-    assert_eq!(fx.sent(), [Open(500), Sig(500, Stop), Open(501), Sig(501, Stop)]);
+    assert!(
+        r.as_ref().is_ok_and(|d| d.contains("held sibling")),
+        "{r:?}"
+    );
+    assert_eq!(
+        fx.sent(),
+        [Open(500), Sig(500, Stop), Open(501), Sig(501, Stop)]
+    );
     // Thawing the incident resumes the primary AND the sibling — neither is left stopped.
     assert!(fx.act(Verdict::Thaw, "i1", None).is_ok());
     assert_eq!(
@@ -2035,9 +2041,17 @@ fn hold_also_on_a_unit_incident_is_a_noop() {
     assert!(fx.freeze("i1", unit_t(EVIL)).is_ok());
     fx.proc(501, "xmrig", None);
     let r = fx.hold_also("i1", pid_t(501, "xmrig"));
-    assert!(r.as_ref().is_ok_and(|d| d.contains("cgroup already covers")), "{r:?}");
+    assert!(
+        r.as_ref()
+            .is_ok_and(|d| d.contains("cgroup already covers")),
+        "{r:?}"
+    );
     // No new freeze: only the original open of the unit's probe pid, if any.
-    assert!(!fx.sent().iter().any(|e| matches!(e, Sig(501, _) | Open(501))));
+    assert!(
+        !fx.sent()
+            .iter()
+            .any(|e| matches!(e, Sig(501, _) | Open(501)))
+    );
 }
 
 #[test]

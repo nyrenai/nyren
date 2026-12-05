@@ -371,6 +371,19 @@ impl Incident {
         matches!(self.held, Held::Pid(_))
     }
 
+    /// `pid` is already one of this incident's held pids (the executor holds it under this id).
+    fn held_pid(&self, pid: u32) -> bool {
+        matches!(&self.held, Held::Pid(pids) if pids.iter().any(|(p, _)| *p == pid))
+    }
+
+    /// Live held pids: the primary and absorbed siblings whose process is still present.
+    fn live_held(&self) -> usize {
+        match &self.held {
+            Held::Pid(pids) => pids.iter().filter(|(p, _)| alive(*p)).count(),
+            _ => 0,
+        }
+    }
+
     /// Records a sibling absorbed into a pid-only incident, so this incident's tamper
     /// re-assert covers its pid too. The executor already holds it under the same id.
     fn absorb_pid(&mut self, pid: u32, start: Option<u64>) {
@@ -1124,8 +1137,21 @@ impl Out {
             .map(|(pid, _)| *pid)
             .collect();
         for pid in expired {
-            self.unhold(pid, true, "no verdict in time");
+            // Never resume a pid an incident has adopted onto its own hold (its SIGSTOP is the
+            // containment now): just drop the stale pre-verdict entry. This closes the race
+            // where expiry would SIGCONT a sibling `related()` has just taken over.
+            let resume = !self.held_in_incident(pid);
+            self.unhold(pid, resume, "no verdict in time");
         }
+    }
+
+    /// `pid` is held on its own pid by some open pid-only incident.
+    fn held_in_incident(&self, pid: u32) -> bool {
+        self.trees
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| matches!(t, Tree::Open(i) if i.held_pid(pid)))
     }
 
     /// The candidate back if it is the first in its tree (now pending); otherwise it is
@@ -1281,14 +1307,14 @@ impl Out {
     /// executor (so the tree entry is stale and should be dropped).
     fn hold_sibling(&self, c: &Candidate, inc: &str) -> Result<(), bool> {
         // Always pid-only: the group it joins is contained per-process, whatever unit it names.
-        // Backfill the start time (a reused pid has another), so the executor and tamper
-        // re-assert bind to THIS process, not whatever later reuses its pid.
-        let start = c.target.start.or_else(|| crate::enrich::proc_start(c.target.pid));
+        // Pass the start time captured when the candidate was enriched (not one re-read now,
+        // which a pid reused since would supply); with it the executor binds to this exact
+        // process, and without it `hold_also` falls back to a fresh comm check at hold time.
         let target = Target {
             pid: Some(c.target.pid as i32),
             comm: Some(c.target.comm.clone()),
             unit: None,
-            start,
+            start: c.target.start,
         };
         match self.contain.lock().unwrap().hold_also(inc, &target) {
             Ok(_) => Ok(()),
@@ -1311,16 +1337,23 @@ impl Out {
         // the same incident instead, and record it so thaw/kill/stop_unit and tamper re-assert
         // cover every held pid. Only a process in the same recorded group (window root) reaches
         // here, which is what the incident is allowed to absorb.
-        let pid_only = matches!(
-            self.trees.lock().unwrap().get(&c.window.root),
-            Some(Tree::Open(i))
-                if i.id == inc && i.pid_hold() && i.members.len() < Self::MAX_HELD_PER_INCIDENT
-        );
+        // `adopt`: this is a pid-only incident with room for another process. `already`: this
+        // pid is one the incident already holds (a duplicate candidate, or one kept past the
+        // cap) — it stays SIGSTOP'd and must never be resumed. `live_held` (not the ever-growing
+        // member list) feeds the cap, so exited siblings free their slot.
+        let (adopt, already) = match self.trees.lock().unwrap().get(&c.window.root) {
+            Some(Tree::Open(i)) if i.id == inc && i.pid_hold() => (
+                i.live_held() < Self::MAX_HELD_PER_INCIDENT || i.held_pid(c.target.pid),
+                i.held_pid(c.target.pid),
+            ),
+            _ => (false, false),
+        };
         // Take the pre-verdict hold off the books FIRST (keeping the SIGSTOP), so the 1-second
         // hold-expiry tick can't SIGCONT this pid in the gap while we adopt it.
         let was_held = self.unhold(c.target.pid, false, "adopting into the incident");
-        let mut resume = !pid_only;
-        if pid_only {
+        // Resume our pre-verdict stop unless the incident holds (or now adopts) this pid.
+        let mut resume = !adopt;
+        if adopt && !already {
             match self.hold_sibling(c, inc) {
                 Ok(()) => {
                     if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root)
@@ -1342,8 +1375,9 @@ impl Out {
                 }
             }
         }
-        // Unit mode (the cgroup holds it) or the per-pid hold was refused: resume our pre-verdict
-        // stop if we had one, so nothing is left stopped with nothing to thaw it.
+        // Unit mode (the cgroup holds it), the cap was hit for a NEW pid, or the per-pid hold was
+        // refused: resume our pre-verdict stop if we had one, so nothing is left stopped with
+        // nothing to thaw it. A pid the incident already holds is never resumed here.
         if resume && was_held {
             signal(c.target.pid, libc::SIGCONT);
         }
@@ -2886,8 +2920,14 @@ mod tests {
     /// unfixed daemon the sibling was resumed (left running, unjudged); this asserts it is held.
     #[test]
     fn a_related_process_in_pid_mode_is_held_then_thawed_with_the_incident() {
-        let mut primary = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let mut sibling = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut primary = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut sibling = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let (pp, sp) = (primary.id(), sibling.id());
         let pstart = crate::enrich::proc_start(pp);
         let sstart = crate::enrich::proc_start(sp);
@@ -2900,7 +2940,11 @@ mod tests {
             start: pstart,
         };
         // Freeze the primary in the shared executor, then open its pid-only incident.
-        out.contain.lock().unwrap().freeze("inc-sib", &ptarget).unwrap();
+        out.contain
+            .lock()
+            .unwrap()
+            .freeze("inc-sib", &ptarget)
+            .unwrap();
         out.open(root, "inc-sib", &ptarget, true);
 
         // A related process arrives: absorbed, and held on its own pid.
@@ -2911,7 +2955,10 @@ mod tests {
         while !stopped(sp) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(stopped(sp), "the related process must be held, not left running");
+        assert!(
+            stopped(sp),
+            "the related process must be held, not left running"
+        );
         // Recorded on the incident so tamper re-assert covers it.
         match out.trees.lock().unwrap().get(root) {
             Some(Tree::Open(i)) => assert!(

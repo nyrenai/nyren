@@ -12,7 +12,7 @@ Enriched kernel events, per-tree windows, the prefilter and the SLM verdict.
 { "model_path": "/var/lib/nyren/model.gguf", "threshold": 0.9, "n_ctx": 4096, "summary_tokens": 80 }
 ```
 
-Default model: [Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf) at threshold 0.9 (the default). Fallback: [LFM2.5-350M Q4_K_M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/main/LFM2.5-350M-Q4_K_M.gguf) at threshold 0.33, set for its score range. Weights are downloaded from the vendor, never committed or bundled.
+The installer's default model is [Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF). The default threshold comes from the model's file name (`decide::model_threshold`): 0.967 for a name starting with `nyren-1`, 0.9 (`DEFAULT_MODEL_THRESHOLD`) for any other. Other models may need their own threshold through `--threshold`, e.g. 0.33 for [LFM2.5-350M Q4_K_M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF), set for its score range. Weights are not in this repository: the installer downloads them from the publisher, and the VM image (`packaging/image.sh`) ships the default model with its licence.
 
 `StubJudge` returns a fixed probability, for tests and hosts without a model.
 
@@ -21,7 +21,7 @@ Default model: [Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/gran
 `Recorder` appends one JSON line per judged candidate:
 
 ```json
-{"model":"model.gguf","decision":"ambiguous","kind":"anomaly","rule":"novelty_exec","prefilter_score":0.4,"p_malicious":0.12,"threshold":0.5,"malicious":false,"window":{"root":"unit:nginx.service","events":[...]}}
+{"model":"granite-4.0-350m-Q4_K_M.gguf","decision":"ambiguous","kind":"anomaly","rule":"novelty_exec","prefilter_score":0.4,"p_malicious":0.12,"threshold":0.9,"malicious":false,"window":{"root":"unit:nginx.service","events":[...]}}
 ```
 
 `p_malicious` is null for signatures; `summary` is present on positives; `malicious` is the final label; `window.events` are `Event`s as in the fixtures.
@@ -46,4 +46,4 @@ Opt-in groups of named rules (`rule_packs` in profile.toml, default `["base"]`),
 
 ## Tests
 
-`cargo test -p nyren-detect`. `fixtures/` holds short synthetic windows (`benign/`, `malicious/`, `model-only/`, labelled in `labels.json`) that the prefilter, guards and both shipped profiles (`packaging/profiles/boat.toml`, `strict.toml`) are checked against; `eval::eval_fixtures` scores them per decision path.
+`cargo test -p nyren-detect`. `fixtures/` holds short synthetic windows (`benign/`, `malicious/`, `model-only/`, labelled in `labels.json`) that the prefilter, guards and the `boat` and `strict` profiles (`packaging/profiles/`) are checked against; `rules-only-wide.toml` is checked to load with every pack; `eval::eval_fixtures` scores them per decision path.

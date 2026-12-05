@@ -54,7 +54,7 @@ struct Args {
     /// Load the eBPF object from this path instead of the embedded one.
     #[arg(long)]
     obj: Option<PathBuf>,
-    /// Control plane `host:port`; without it nothing is sent.
+    /// Control plane `host:port` or `wss://host/path`; without it nothing is sent.
     #[arg(long, env = "NYREN_CONTROL_PLANE")]
     control_plane: Option<String>,
     /// The old name of `--control-plane`; ignored when that is set.
@@ -80,9 +80,9 @@ struct Args {
     #[arg(long, env = "NYREN_PROFILE", default_value = crate::profile::DEFAULT_PATH)]
     profile: PathBuf,
     /// What may freeze: rules-then-model (default; rules and guards at once, then the model's
-    /// verdict at or above the threshold), rules-only (the model is not loaded) or advisory
-    /// (the model scores and reports; only rules and guards freeze). Overrides the profile's
-    /// `decision_mode`.
+    /// verdict at or above the threshold), rules-only (the model is not loaded), advisory
+    /// (the model scores and reports; only rules and guards freeze) or model-only (every
+    /// candidate goes to the model). Overrides the profile's `decision_mode`.
     #[arg(long)]
     decision_mode: Option<nyren_detect::decide::Mode>,
     /// Turn the licence gate off: always fully protected (self-hosted builds).

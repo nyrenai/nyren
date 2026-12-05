@@ -17,3 +17,94 @@ nyren is self-healing security for any Linux VM. This repository is the daemon: 
 **The nyren platform** is the hosted side at [nyren.ai](https://nyren.ai): one console for every VM, and AI agents that find the cause of a frozen intrusion, write the fix and open a pull request that a person reviews and merges.
 
 Ships and is tested on Ubuntu 24.04 (x86_64), as an image or an install script.
+
+## Install
+
+Ubuntu 24.04 on x86_64, with a licence key from [app.nyren.ai](https://app.nyren.ai/billing):
+
+```sh
+curl -fsSL https://nyren.ai/install.sh | NYREN_LICENCE_KEY=<key> sh
+```
+
+This installs the release the installer is pinned to (`NYREN_RELEASE=<tag>` picks another) with the `strict` profile, the default model and nyren's control plane. Arguments go to `packaging/install.sh` of that release: `… | NYREN_LICENCE_KEY=<key> sh -s -- --profile boat`.
+
+By hand, from a [release](https://github.com/nyrenai/nyren/releases) (`<tag>` is its tag; the installer, unit and profiles come from the same tag as the binary):
+
+```sh
+git clone --branch <tag> https://github.com/nyrenai/nyren.git
+cd nyren/packaging
+r=https://github.com/nyrenai/nyren/releases/download/<tag>
+curl -fsSLO $r/nyrend
+curl -fsSLO $r/SHA256SUMS
+sha256sum -c SHA256SUMS
+sudo ./install.sh --profile strict --licence <key>
+```
+
+`install.sh` copies nyrend to `/usr/local/bin`, writes `/etc/nyren/` (the profile, `nyrend.env`, the licence key in `licence.env`, mode 0600), installs the model under `/var/lib/nyren` and enables `nyrend.service`. A model and a control plane can follow as arguments: `sudo ./install.sh [--model-sha256 <hex>] <model path or URL> <host:port | wss://host/path>`. A model given this way replaces the installed one; without one, a re-run keeps it. `/etc/nyren/nyrend.env` defaults to `NYREN_CONTROL_PLANE=wss://control-plane.nyren.ai/v1/uplink`; set another address and `systemctl restart nyrend` to report elsewhere.
+
+`journalctl -u nyrend` shows the profile loaded, the model and its threshold, and the hooks attached. [`packaging/image.sh`](packaging/image.sh) builds an Ubuntu 24.04 cloud image with nyrend and the default model installed.
+
+## What leaves the VM
+
+Raw kernel events stay on the VM. nyrend dials out to its control plane; nothing listens on the VM. It sends:
+
+- heartbeats (version, protection state, counters, the model's file name) and per-second event counts with a prefilter score;
+- incidents: what was flagged, why, and what was frozen;
+- the licence key, to check it;
+- for the false-positive check after a freeze: the incident's event window and history, its processes, unit file and touched files. Command lines are sent as the sensor saw them, with the values of some secret-looking flags (`--password`, `--token`, …) masked. File contents pass a compiled-in deny-list, with secrets redacted;
+- while an incident is open, answers to read-only evidence questions about it, through the same deny-list and redaction.
+
+In the host profile, `fp_check = "off"` stops the false-positive check and `[evidence] access = "off"` stops the evidence answers. `[fp_check] via = "gateway"` sends the false-positive check to nyren's LLM gateway instead of the control plane. Without a control plane address nothing is sent. The protocol is in [`crates/nyren-proto`](crates/nyren-proto/README.md).
+
+## Decision modes and profiles
+
+`decision_mode` in `/etc/nyren/profile.toml`, `--decision-mode` in `NYREND_ARGS`, or `NYREN_DECISION_MODE` with the one-line installer:
+
+- `rules-then-model` (default): host guards, the profile's freeze rules and its rule packs freeze at once; every other candidate goes to the local model, and a verdict at or above its threshold freezes.
+- `rules-only`: no model is loaded; only rules and guards freeze.
+- `advisory`: the model judges and reports; only rules and guards freeze.
+- `model-only`: every candidate goes to the model.
+
+The host guards (a write to `/etc/ld.so.preload`, the reverse-shell shape, daemon tamper) freeze in every mode. Rule packs (`rule_packs`, default `["base"]`) add named rules: `persistence`, `credential-access`, `download-exec`, `web-shell` ([`crates/nyren-detect`](crates/nyren-detect/README.md)). `--dry-run` in `NYREND_ARGS` reports without freezing.
+
+The host profile names what the host runs on purpose, so it is not escalated. [`packaging/profiles`](packaging/profiles) holds `strict` (the default), `boat` (for Boat cloud sandboxes, whose agent runs commands as root; `install.sh` picks it there on its own) and `rules-only-wide` (`rules-only` with every rule pack on). The one-line installer fetches `strict` and `boat`; install `rules-only-wide` by hand.
+
+**The model.** nyrend runs one GGUF model on the CPU through llama.cpp (`NYREN_MODEL`). The default is [IBM Granite 4.0 350M Q4_K_M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF) (Apache-2.0), downloaded from its publisher at a pinned commit and checked against its sha256; the weights are not in this repository. Any GGUF model works. The default threshold comes from the model's file name, which the installer keeps: 0.967 for a name starting with `nyren-1`, 0.9 for any other; `--threshold` in `NYREND_ARGS` sets another. If the model is missing or does not load, nyrend logs an error and keeps running with rules and guards.
+
+**Licence gate.** With a control plane, a host whose licence is reported invalid past its grace period stops detecting and freezing and releases self-protection; what is already frozen stays frozen. A new host is protected in `grace` until the first answer. `--no-licence-gate`, or `licence_gate = false` in the profile, turns the gate off for self-hosted setups.
+
+## Build from source
+
+On an x86_64 Ubuntu or Debian host (the script installs what it needs with `apt-get` and rustup):
+
+```sh
+packaging/build.sh                  # nyrend with the kernel programs and the model runtime, into dist/
+NYREN_LLAMA=0 packaging/build.sh    # static musl build without the model runtime
+```
+
+Releases are built the same way. Checks:
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+```
+
+| Crate | What it is |
+|---|---|
+| [`nyrend`](crates/nyrend) | the daemon |
+| [`nyren-ebpf`](crates/nyren-ebpf) | kernel programs (built with nightly and bpf-linker, outside the workspace) |
+| [`nyren-common`](crates/nyren-common) | event layouts shared by the kernel programs and nyrend |
+| [`nyren-detect`](crates/nyren-detect) | enriched events, windows, prefilter, rules, decisions and the model judge |
+| [`contain`](crates/contain) | the freeze-first containment executor |
+| [`nyren-evidence`](crates/nyren-evidence) | incident-scoped, read-only answers about the VM, and the incident trace store |
+| [`nyren-proto`](crates/nyren-proto) | wire types for the link to the control plane |
+| [`nyren-uplink`](crates/nyren-uplink) | the daemon's link to the control plane |
+
+## Security
+
+Report a vulnerability privately, as described in [SECURITY.md](SECURITY.md).
+
+## Licence
+
+[Apache-2.0](LICENSE). The kernel programs in `crates/nyren-ebpf` and the code they share in `crates/nyren-common` are MIT OR GPL-2.0 ([LICENSES/](LICENSES)). Models are not part of this repository and come under their own licences.

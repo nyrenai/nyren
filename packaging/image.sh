@@ -33,7 +33,11 @@ rm -rf "$stage" && mkdir -p "$stage"
 [ -s "$cache/base.img" ] || { curl -fsSL -o "$cache/base.img.part" "$base_url"; mv "$cache/base.img.part" "$cache/base.img"; }
 model_cache=$cache/model-$(printf '%s' "$model_url" | sha256sum | cut -c1-16)
 mkdir -p "$model_cache"
-[ -s "$model_cache/$model_name" ] || { curl -fsSL -o "$model_cache/$model_name.part" "$model_url"; mv "$model_cache/$model_name.part" "$model_cache/$model_name"; }
+if [ ! -s "$model_cache/$model_name" ]; then
+  curl -fsSL -o "$model_cache/$model_name.part" "$model_url"
+  [ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name.part" | sha256sum -c --quiet
+  mv "$model_cache/$model_name.part" "$model_cache/$model_name"
+fi
 [ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name" | sha256sum -c --quiet
 [ -s "$cache/LICENSE-2.0.txt" ] || curl -fsSL -o "$cache/LICENSE-2.0.txt" "$license_url"
 

@@ -116,6 +116,8 @@ run STUB_RUNNING=1 -- https://example.com/login.gguf
 check "a failed run on a running host lifts its kill switch" '[ "$code" != 0 ] && [ ! -e /run/nyren/disable-enforce ]'
 run -- "$work/nyren-1 preview.gguf"
 check "a model name with a space keeps its prefix" '[ "$(model_env)" = /var/lib/nyren/nyren-1_preview.gguf ]'
+run -- https://example.com/models/incidents
+check "a model name always ends in .gguf" '[ "$(model_env)" = /var/lib/nyren/incidents.gguf ] && [ -f /var/lib/nyren/incidents.gguf ]'
 run -- "$work/local.gguf"
 check "re-run with a local model: replaces the model" '[ "$(model_env)" = /var/lib/nyren/local.gguf ] && [ "$(cat /var/lib/nyren/local.gguf)" = GGUFlocal ] && [ "$(ls -A /var/lib/nyren)" = local.gguf ]'
 run -- --model-sha256 "$(sha256sum "$work/local.gguf" | cut -d' ' -f1)" "$work/local.gguf"
@@ -130,7 +132,7 @@ echo old-granite > /var/lib/nyren/model.gguf
 printf 'NYREN_CONTROL_PLANE=wss://control-plane.nyren.ai/v1/uplink\nNYREN_MODEL=/var/lib/nyren/model.gguf\nNYREND_ARGS=\n' > /etc/nyren/nyrend.env
 run --
 check "host from an older release: re-run keeps model.gguf" '[ "$(model_env)" = /var/lib/nyren/model.gguf ] && [ "$(cat /var/lib/nyren/model.gguf)" = old-granite ] && ! grep -q "^curl" "$log"'
-sed -i 's|^NYREN_MODEL=.*|NYREN_MODEL="/var/lib/nyren/model.gguf"|' /etc/nyren/nyrend.env
+sed -i 's|^NYREN_MODEL=.*|NYREN_MODEL= "/var/lib/nyren/model.gguf" |' /etc/nyren/nyrend.env
 run --
 check "a quoted NYREN_MODEL is kept too" '! grep -q "^curl" "$log" && [ "$(cat /var/lib/nyren/model.gguf)" = old-granite ]'
 

@@ -65,7 +65,7 @@ install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
 install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 
 [ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
-installed=$(sed -n 's/^NYREN_MODEL=//p' /etc/nyren/nyrend.env | tail -n 1)
+installed=$(sed -n 's/^NYREN_MODEL=[[:space:]]*//p' /etc/nyren/nyrend.env | tail -n 1 | sed 's/[[:space:]]*$//')
 installed=${installed#[\"\']}
 installed=${installed%[\"\']}
 if [ -z "$model" ] && { [ -z "$installed" ] || [ ! -s "$installed" ]; }; then
@@ -76,7 +76,7 @@ if [ -n "$model" ]; then
   name=${model%%[?#]*}
   name=${name##*/}
   name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' _)
-  case "$name" in ''|.*) name=model.gguf ;; esac
+  case "$name" in ''|.*) name=model.gguf ;; *.gguf) ;; *) name=$name.gguf ;; esac
   dest=/var/lib/nyren/$name
   part=$(mktemp /var/lib/nyren/.model.XXXXXX)
   case "$model" in

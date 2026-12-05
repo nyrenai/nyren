@@ -46,7 +46,7 @@ case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
 switch=
 if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
-  trap 'rm -f /run/nyren/disable-enforce' EXIT
+  trap '[ -z "$switch" ] || rm -f /run/nyren/disable-enforce' EXIT
   install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
 fi
 install -d -m 0755 /etc/nyren /var/lib/nyren

@@ -56,6 +56,12 @@ impl CrateContain {
         }
     }
 
+    /// Whether an executor incident holds `pid` on its own pid — the resume gate the pipeline
+    /// consults (under the executor lock) before resuming a pre-verdict hold.
+    pub fn holds_pid(&self, pid: i32) -> bool {
+        self.inner.holds_pid(pid)
+    }
+
     /// Absorbs a related process into an open PID-ONLY incident, holding it on its own pid
     /// (see [`contain::Contain::hold_also`]). Always pid-only: the recorded group is contained
     /// per-process, so a sibling's own unit is never used as a freeze scope here. The daemon
@@ -98,7 +104,7 @@ fn run_hook(path: &Path, args: &[String; 3]) {
                 Some(status) if status.success() => return Ok(()),
                 Some(status) => return Err(status.to_string()),
                 None if start.elapsed() > HOOK_TIMEOUT => {
-                    let _ = child.kill();
+                    let _ = child.kill(); // one-owner-exempt: self-spawned hook child, not a contained target
                     let _ = child.wait();
                     return Err(format!("killed after {}s", HOOK_TIMEOUT.as_secs()));
                 }

@@ -290,7 +290,11 @@ async fn daemon(args: Args) -> Result<()> {
                     kills = total;
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("nyrend: interrupted, stopping");
+                pipeline.goodbye().await;
+                break;
+            }
             _ = term.recv() => {
                 eprintln!("nyrend: SIGTERM, stopping");
                 pipeline.goodbye().await;

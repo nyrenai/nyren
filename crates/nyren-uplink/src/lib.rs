@@ -26,7 +26,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-pub use contain::{Call, Containment, LocalContain, RecordingContain, Target, Verdict};
+pub use contain::{Call, Containment, RecordingContain, Target, Verdict};
 pub use ws::{
     AGENT_VERSION_HEADER, DEAD_AFTER, MACHINE_ID_HEADER, PING_EVERY, Ws, tls_config, with_roots,
 };

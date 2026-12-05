@@ -122,13 +122,19 @@ fn tamper_rule() -> crate::profile::Rule {
     }
 }
 
-fn signal(pid: u32, sig: i32) -> bool {
-    // SAFETY: kill(2) takes plain integers.
-    unsafe { libc::kill(pid as i32, sig) == 0 }
+/// Which identity a gated pre-verdict release matches (see [`Out::resume_gated`]).
+enum Who {
+    /// A verdict for a specific candidate: release only a hold with this exact start.
+    Verdict(Option<u64>),
+    /// Expiry/shutdown: release the pid's hold by its own identity.
+    SelfId,
 }
 
 fn alive(pid: u32) -> bool {
-    signal(pid, 0)
+    // A liveness read (no signal): the kernel keeps /proc/<pid> while the task exists (a zombie
+    // included — callers pair this with `zombie`). Kept a read so the one owner module holds
+    // every actual signal.
+    std::path::Path::new("/proc").join(pid.to_string()).exists()
 }
 
 /// Units and cgroups never paused (nyrend itself, Boat's agent, ssh, tailscale, systemd).
@@ -264,8 +270,10 @@ struct Out {
     frozen: Mutex<HashSet<u32>>,
     /// Process trees (window roots) with a candidate before the model or an open incident.
     trees: Mutex<HashMap<String, Tree>>,
-    /// Candidates paused until the model decides, with the time they were paused.
-    holds: Mutex<HashMap<u32, std::time::Instant>>,
+    /// Pre-verdict holds, behind their OWN lock (the owner `contain::Preverdict`), independent of
+    /// `contain` so a candidate is stopped promptly even while a verdict's systemctl call holds
+    /// the executor lock. Lock order is ALWAYS `contain` then `preverdict`, never the reverse.
+    preverdict: Mutex<contain::Preverdict>,
     /// Per candidate pid: when each stage happened (monotonic ns), for `timings`.
     stamps: Mutex<HashMap<u32, Stamps>>,
     /// Candidate pids in a core system unit, with that unit.
@@ -379,12 +387,6 @@ impl Incident {
             if pids.iter().any(|(p, s)| *p == pid && *s == start && same_process(pid, *s)))
     }
 
-    /// Some held pid is still the SAME live process at `pid`; a recycled pid does not count.
-    fn holds_live_pid(&self, pid: u32) -> bool {
-        matches!(&self.held, Held::Pid(pids)
-            if pids.iter().any(|(p, s)| *p == pid && same_process(pid, *s)))
-    }
-
     /// Live held pids: the primary and absorbed siblings whose process is still present.
     fn live_held(&self) -> usize {
         match &self.held {
@@ -496,16 +498,12 @@ impl Undone {
     }
 
     fn redo(&self) -> std::io::Result<()> {
+        // Every re-freeze / re-stop goes through the contain owner (the one module allowed to
+        // write a freezer knob or signal), so the stray-caller test stays green.
         match self {
-            Undone::Thawed(d) => fs::write(d.join("cgroup.freeze"), "1"),
-            Undone::MovedOut(d, pid) => fs::write(d.join("cgroup.procs"), pid.to_string()),
-            Undone::Resumed(pid) => {
-                if signal(*pid, libc::SIGSTOP) {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            }
+            Undone::Thawed(d) => contain::reassert_freeze(d),
+            Undone::MovedOut(d, pid) => contain::reassert_move(d, *pid as i32),
+            Undone::Resumed(pid) => contain::reassert_stop(*pid as i32),
         }
     }
 }
@@ -604,7 +602,9 @@ impl Pipeline {
                 .unwrap_or_default(),
             frozen: Mutex::new(HashSet::new()),
             trees: Mutex::new(HashMap::new()),
-            holds: Mutex::new(HashMap::new()),
+            preverdict: Mutex::new(contain::Preverdict::new(
+                contain::Config::default().proc_root,
+            )),
             stamps: Mutex::new(HashMap::new()),
             hold: opts.hold.filter(|_| !opts.dry_run),
             core: Mutex::new(HashMap::new()),
@@ -976,6 +976,22 @@ impl Pipeline {
 
     /// The last heartbeat, marked `stopping`, before nyrend exits on request.
     pub async fn goodbye(&self) {
+        // Resume every pre-verdict hold no incident owns, so a restart never leaves a candidate
+        // that was mid-judgement SIGSTOP'd with no record for the next daemon. Count only the ones
+        // actually resumed ("released unjudged at shutdown"), so a restart can never be a silent
+        // way past judgement. Executor gate first, then the pre-verdict release (the one order).
+        let pids = self.shared.preverdict.lock().unwrap().pids();
+        let mut released = 0usize;
+        for pid in pids {
+            // Blocking (shutdown path) is fine; resume_gated is the one place both locks are taken.
+            if self.shared.resume_gated(pid, Who::SelfId, false) == Some(contain::Release::Resumed)
+            {
+                released += 1;
+            }
+        }
+        if released > 0 {
+            eprintln!("nyrend: released {released} pre-verdict hold(s) unjudged at shutdown");
+        }
         if let Some(u) = &self.shared.uplink {
             u.goodbye(Duration::from_secs(1)).await;
         }
@@ -1025,7 +1041,7 @@ impl Out {
             "{}; {unit} is a core system unit, not frozen on a model verdict",
             c.reason
         );
-        self.unhold(pid, true, "core system unit");
+        self.unhold(pid, true, c.target.start, "core system unit");
         let inc = self.next(true).1.unwrap_or_default();
         let detector = if verdict.is_some() {
             "model".to_owned()
@@ -1049,7 +1065,7 @@ impl Out {
             "{}; the model is advisory: reported, not frozen (rules and guards decide)",
             c.reason
         );
-        self.unhold(pid, true, "model advisory");
+        self.unhold(pid, true, c.target.start, "model advisory");
         let inc = self.next(true).1.unwrap_or_default();
         let timings = self.timings(pid, "model", None);
         self.anomaly(c, &inc, false, &[verdict], "model", (timings, None));
@@ -1098,77 +1114,152 @@ impl Out {
         {
             return;
         }
-        if signal(pid, libc::SIGSTOP) {
-            self.stamp(pid, |t| t.hold = Some(mono_ns()));
-            self.holds
-                .lock()
-                .unwrap()
-                .insert(pid, std::time::Instant::now());
-            if self.print {
-                let ts = c
-                    .window
-                    .events
-                    .iter()
-                    .rev()
-                    .find(|e| e.proc.pid == pid)
-                    .map_or(0, |e| e.ts);
+        // The ONE place a candidate is SIGSTOP'd: the owner opens a pidfd, stops THROUGH it, then
+        // reads and records identity under the pin. Uses only the pre-verdict lock (never the
+        // executor lock), so a candidate is held promptly even while a verdict's systemctl call
+        // holds the executor. If it cannot hold (cap reached, or the pidfd/stop failed), the
+        // candidate is judged WITHOUT a hold and that is reported — never a bare-pid stop, never a
+        // hold without a pidfd.
+        use contain::PreHoldResult as R;
+        // Bind the result so the pre-verdict guard is dropped BEFORE the arms run (an arm that
+        // re-locks it must never run while the scrutinee guard is held).
+        let outcome = self
+            .preverdict
+            .lock()
+            .unwrap()
+            .hold(pid as i32, c.target.start);
+        match outcome {
+            R::Recycled => {
+                // The pid was reused since it was flagged: an innocent process was stopped. Let it
+                // go AT ONCE through the gate (resumed unless an incident holds that identity).
+                // try_only: this runs on the event-drain loop, so never block on the executor; if
+                // it is busy, expiry resumes the innocent instead.
+                match self.resume_gated(pid as i32, Who::SelfId, true) {
+                    Some(contain::Release::Resumed) => eprintln!(
+                        "nyrend: candidate pid {pid} ({}) was a recycled pid; stopped innocent released at once",
+                        c.target.comm
+                    ),
+                    Some(_) => eprintln!(
+                        "nyrend: candidate pid {pid} ({}) was a recycled pid held by an incident; left stopped",
+                        c.target.comm
+                    ),
+                    None => {
+                        // Executor busy (a StopUnit systemctl): back-date the hold so the next
+                        // expiry tick resumes this innocent as soon as the executor frees, rather
+                        // than waiting out the whole hold window.
+                        self.preverdict.lock().unwrap().mark_expireable(pid as i32);
+                        eprintln!(
+                            "nyrend: candidate pid {pid} ({}) was a recycled pid; release deferred (executor busy), expiry will resume it",
+                            c.target.comm
+                        );
+                    }
+                }
+            }
+            R::Held => {
+                self.stamp(pid, |t| t.hold = Some(mono_ns()));
+                if self.print {
+                    let ts = c
+                        .window
+                        .events
+                        .iter()
+                        .rev()
+                        .find(|e| e.proc.pid == pid)
+                        .map_or(0, |e| e.ts);
+                    eprintln!(
+                        "nyrend: hold pid {pid} ({}) event-to-hold {} us",
+                        c.target.comm,
+                        wall_ns().saturating_sub(ts) / 1000
+                    );
+                }
+            }
+            R::Already => {}
+            other => {
                 eprintln!(
-                    "nyrend: hold pid {pid} ({}) event-to-hold {} us",
+                    "nyrend: candidate pid {pid} ({}) judged WITHOUT a pre-verdict hold: {}",
                     c.target.comm,
-                    wall_ns().saturating_sub(ts) / 1000
+                    match other {
+                        R::AtCap => "pre-verdict hold cap reached",
+                        _ => "could not open a pidfd or stop failed (process gone or fd limit)",
+                    }
                 );
             }
         }
     }
 
-    /// Ends a hold. `resume` sends SIGCONT; false leaves the stop to whoever froze it next.
-    /// Ends a pre-verdict hold; returns whether one was in effect. `resume` sends SIGCONT,
-    /// false leaves the stop to whoever froze it next.
-    fn unhold(&self, pid: u32, resume: bool, why: &str) -> bool {
-        let Some(since) = self.holds.lock().unwrap().remove(&pid) else {
-            return false;
+    /// The SOLE place both the executor lock (E) and the pre-verdict lock (P) are taken, in the
+    /// fixed order E-then-P. Every gated pre-verdict release routes through here, so the double
+    /// lock is written in exactly one reviewed function — a guard is never held across another
+    /// lock anywhere else (enforced textually by the `one_signal_owner` test). Holding E across
+    /// the P release closes the gate→SIGCONT TOCTOU (an incident can't adopt the pid in between).
+    ///
+    /// `try_only` uses `try_lock` on E for the event-drain paths (expiry, the recycled arm): if
+    /// the executor is busy (a StopUnit systemctl), it returns `None` and the caller defers — a
+    /// RESUME is delayed (the process stays stopped, fail-safe), never a new hold. The judge and
+    /// shutdown paths block.
+    fn resume_gated(&self, pid: i32, who: Who, try_only: bool) -> Option<contain::Release> {
+        let executor = if try_only {
+            self.contain.try_lock().ok()?
+        } else {
+            self.contain.lock().unwrap()
         };
-        if resume {
-            signal(pid, libc::SIGCONT);
+        let gated = !executor.holds_pid(pid);
+        let mut pv = self.preverdict.lock().unwrap();
+        let r = match who {
+            Who::Verdict(expect) => pv.release(pid, expect, gated),
+            Who::SelfId => pv.release_self(pid, gated),
+        };
+        drop(pv);
+        drop(executor);
+        Some(r)
+    }
+
+    /// Ends a pre-verdict hold; returns whether one in the caller's name was in effect. `resume`
+    /// requests SIGCONT; `expect_start` is the flagged candidate's start, so a late verdict for an
+    /// exited candidate never releases a hold a reused pid now carries. The actual SIGCONT fires
+    /// only if an incident does not hold this pid (via [`Out::resume_gated`]).
+    fn unhold(&self, pid: u32, resume: bool, expect_start: Option<u64>, why: &str) -> bool {
+        let r = if resume {
+            // Blocking E is fine on the verdict/judge path (already serialized through the executor).
+            self.resume_gated(pid as i32, Who::Verdict(expect_start), false)
+                .unwrap_or(contain::Release::Absent)
+        } else {
+            // No resume: just drop the hold, pre-verdict lock only, no executor gate needed.
+            self.preverdict
+                .lock()
+                .unwrap()
+                .release(pid as i32, expect_start, false)
+        };
+        if r != contain::Release::Absent {
+            eprintln!("nyrend: hold pid {pid} ended: {why}");
         }
-        eprintln!(
-            "nyrend: hold pid {pid} ended after {} ms: {why}",
-            since.elapsed().as_millis()
-        );
-        true
+        r != contain::Release::Absent
     }
 
     /// Holds without a verdict in time are resumed: a stuck model never leaves anything paused.
+    /// Each expired pid is gated against the executor before its SIGCONT (never resume a pid an
+    /// incident has adopted onto its own hold).
     fn expire_holds(&self) {
         let Some(limit) = self.hold else {
             return;
         };
-        let expired: Vec<u32> = self
-            .holds
+        let expired = self
+            .preverdict
             .lock()
             .unwrap()
-            .iter()
-            .filter(|(_, t)| t.elapsed() >= limit)
-            .map(|(pid, _)| *pid)
-            .collect();
+            .expired(limit, std::time::Instant::now());
         for pid in expired {
-            // Never resume a pid an incident has adopted onto its own hold (its SIGSTOP is the
-            // containment now): just drop the stale pre-verdict entry. This closes the race
-            // where expiry would SIGCONT a sibling `related()` has just taken over.
-            let resume = !self.held_in_incident(pid);
-            self.unhold(pid, resume, "no verdict in time");
+            // Expiry runs inline on the event-drain loop, so it must NEVER block on the executor
+            // lock (a StopUnit systemctl can hold it for seconds). try_only: if the executor is
+            // busy, stop this tick — the process stays stopped (fail-safe) and the next tick
+            // retries. release by the hold's OWN identity.
+            match self.resume_gated(pid, Who::SelfId, true) {
+                Some(r) if r != contain::Release::Absent => {
+                    eprintln!("nyrend: hold pid {pid} ended: no verdict in time");
+                }
+                Some(_) => {}
+                None => break, // executor busy; retry next tick
+            }
         }
-    }
-
-    /// The SAME live process at `pid` is held on its own pid by some open pid-only incident. A
-    /// pid reused by a new process does NOT count, so a later candidate that happens to reuse an
-    /// old incident's pid still has its own pre-verdict stop resumed on expiry.
-    fn held_in_incident(&self, pid: u32) -> bool {
-        self.trees
-            .lock()
-            .unwrap()
-            .values()
-            .any(|t| matches!(t, Tree::Open(i) if i.holds_live_pid(pid)))
     }
 
     /// The candidate back if it is the first in its tree (now pending); otherwise it is
@@ -1368,10 +1459,11 @@ impl Out {
             }
             _ => (false, false),
         };
-        // Take the pre-verdict hold off the books FIRST (keeping the SIGSTOP), so the 1-second
-        // hold-expiry tick can't SIGCONT this pid in the gap while we adopt it.
-        let was_held = self.unhold(c.target.pid, false, "adopting into the incident");
-        // Resume our pre-verdict stop unless the incident holds (or now adopts) this pid.
+        // Resume our pre-verdict stop unless the incident holds (or now adopts) this pid. The
+        // pre-verdict hold stays in place (keeping the SIGSTOP) through the adoption; we release
+        // it exactly once at the end. A fresh candidate is far younger than the hold-expiry
+        // window, so expiry cannot race the adoption, and the executor's release gate would skip
+        // it anyway once it is adopted.
         let mut resume = !adopt;
         if adopt && !already {
             match self.hold_sibling(c, inc) {
@@ -1395,12 +1487,19 @@ impl Out {
                 }
             }
         }
-        // Unit mode (the cgroup holds it), the cap was hit for a NEW pid, or the per-pid hold was
-        // refused: resume our pre-verdict stop if we had one, so nothing is left stopped with
-        // nothing to thaw it. A pid the incident already holds is never resumed here.
-        if resume && was_held {
-            signal(c.target.pid, libc::SIGCONT);
-        }
+        // One owner-gated release: SIGCONT (through the pre-verdict pidfd) only when we did NOT
+        // adopt it, and never if an incident now holds this pid — so nothing is left stopped with
+        // nothing to thaw it, and nothing adopted is resumed out from under its hold.
+        self.unhold(
+            c.target.pid,
+            resume,
+            c.target.start,
+            if resume {
+                "not absorbed into the incident"
+            } else {
+                "adopted into the incident"
+            },
+        );
         if self.print {
             println!(
                 "related rule={} pid={} incident={inc}",
@@ -1804,7 +1903,7 @@ fn start_judge(
             }
             // The tree's candidate goes no further: the next one that waited on it is judged.
             let pass = |c: &Candidate, why: &str| {
-                out.unhold(c.target.pid, true, why);
+                out.unhold(c.target.pid, true, c.target.start, why);
                 for w in out.release(&c.window.root) {
                     if let Some(w) = out.enter(w) {
                         out.stamp(w.target.pid, |t| t.queued = Some(mono_ns()));
@@ -1924,10 +2023,15 @@ fn start_judge(
                             // freeze is a SIGSTOP of its own, so ours must not resume it. But if
                             // containment was refused (a protected process), resume our pre-verdict
                             // SIGSTOP rather than leave it stopped with nothing to thaw it.
-                            out.unhold(pid, target.unit.is_some() || !r.1, "malicious, contained");
+                            out.unhold(
+                                pid,
+                                target.unit.is_some() || !r.1,
+                                c.target.start,
+                                "malicious, contained",
+                            );
                             r
                         } else {
-                            out.unhold(pid, false, "exited before the verdict");
+                            out.unhold(pid, false, c.target.start, "exited before the verdict");
                             let what;
                             (target, what) = rest_of_tree(&out.cgroup_root, &c);
                             c.reason = format!(
@@ -2355,7 +2459,9 @@ mod tests {
             mode: decide::Mode::RulesThenModel,
             frozen: Mutex::new(HashSet::new()),
             trees: Mutex::new(HashMap::new()),
-            holds: Mutex::new(HashMap::new()),
+            preverdict: Mutex::new(contain::Preverdict::new(
+                contain::Config::default().proc_root,
+            )),
             stamps: Mutex::new(HashMap::new()),
             hold: None,
             core: Mutex::new(HashMap::new()),
@@ -2397,6 +2503,126 @@ mod tests {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// Runs `f` in a thread and fails (rather than stalling CI) if it does not finish in `secs` —
+    /// so a lock-order regression on a pre-verdict path that would deadlock is caught as a test
+    /// failure. Drives each path THROUGH THE PIPELINE (the level at which the locks are taken).
+    fn within<F: FnOnce() + Send + 'static>(secs: u64, f: F) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(secs)).is_ok(),
+            "pre-verdict path did not complete within {secs}s (deadlock?)"
+        );
+    }
+
+    fn out_holding() -> Arc<Out> {
+        let mut o = out_with("/nonexistent", None, None);
+        o.hold = Some(Duration::from_millis(1));
+        Arc::new(o)
+    }
+
+    /// The recycled arm (hold → gated release via resume_gated) must not deadlock on the
+    /// pre-verdict lock — the exact regression a prior round shipped.
+    #[test]
+    fn recycled_arm_runs_to_completion() {
+        let out = out_holding();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut c = candidate(pid);
+        c.target.start = Some(1); // deliberately wrong → Recycled → immediate gated release
+        let o = out.clone();
+        within(5, move || o.hold(&c));
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    /// Expiry (pre-verdict lock + executor gate via resume_gated) must run to completion.
+    #[test]
+    fn expiry_runs_to_completion() {
+        let out = out_holding();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut c = candidate(pid);
+        c.target.unit = None;
+        out.hold(&c);
+        std::thread::sleep(Duration::from_millis(5)); // past the 1ms hold window
+        let o = out.clone();
+        within(5, move || o.expire_holds());
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    /// Field 22 (start time) of `/proc/<pid>/stat`, counting from the last ')' so a comm with
+    /// spaces/parens can't fool it.
+    fn proc_start_of(pid: u32) -> Option<u64> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = &s[s.rfind(')')? + 1..];
+        after.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// Field 3 (state char) of `/proc/<pid>/stat`: 'T' is stopped, 'R'/'S' running/sleeping.
+    fn proc_state_of(pid: u32) -> Option<char> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        s[s.rfind(')')? + 1..].split_whitespace().next()?.chars().next()
+    }
+
+    /// Polls up to `secs` until `pid`'s state satisfies `want` on a DEFINITE read (an unreadable
+    /// `/proc` never counts). Used to confirm a real stop ('T') and a real resume (not 'T').
+    fn state_within(pid: u32, secs: u64, want: impl Fn(char) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if matches!(proc_state_of(pid), Some(s) if want(s)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A benign-verdict unhold (resume path through resume_gated) must run to completion AND
+    /// actually resume the child — it passes the real start so the identity-matched release fires.
+    #[test]
+    fn verdict_unhold_runs_to_completion() {
+        let out = out_holding();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = proc_start_of(pid);
+        let mut c = candidate(pid);
+        c.target.unit = None;
+        out.hold(&c);
+        // Establish the stop first, so the resume assertion proves a real stop→resume transition.
+        assert!(
+            state_within(pid, 2, |s| s == 'T'),
+            "the hold did not stop the child"
+        );
+        let o = out.clone();
+        within(5, move || {
+            assert!(
+                o.unhold(pid, true, start, "benign"),
+                "the hold should be released by its own candidate"
+            );
+        });
+        // And it must actually resume the child (a confirmed non-'T' read), not merely drop the hold.
+        assert!(
+            state_within(pid, 2, |s| s != 'T'),
+            "the child was not resumed (still stopped) after a benign verdict"
+        );
+        child.kill().ok();
+        child.wait().ok();
     }
 
     /// A guard freeze is followed by a `contained` carrying the model's verdict and its times.

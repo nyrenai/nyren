@@ -19,8 +19,6 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag }}
 
-      - uses: dtolnay/rust-toolchain@stable
-
       - name: Check the version
         env:
           TAG: ${{ inputs.tag }}

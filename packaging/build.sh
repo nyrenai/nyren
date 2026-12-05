@@ -33,8 +33,9 @@ rustup toolchain install "$nightly" --profile minimal --component rust-src
 bpf_linker=0.13.0
 bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
 # CI (and so every release) always builds with the pinned version; elsewhere an installed one is kept.
-if ! command -v bpf-linker >/dev/null || { [ -n "${CI:-}" ] && [ "$(bpf-linker --version | awk '{print $2}')" != "$bpf_linker" ]; }; then
+if ! command -v bpf-linker >/dev/null || { [ "${CI:-}" = true ] && [ "$(bpf-linker --version | awk '{print $2}')" != "$bpf_linker" ]; }; then
   tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
   curl -fsSL -o "$tmp/bpf-linker.tar.zst" "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
   echo "$bpf_linker_sha256  $tmp/bpf-linker.tar.zst" | sha256sum -c --quiet
   zstd -dc "$tmp/bpf-linker.tar.zst" | tar -x -C "$tmp"

@@ -58,7 +58,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if pgrep -x nyrend >/dev/null && [ ! -e /run/nyren/disable-enforce ]; then
-  install -d /run/nyren && touch /run/nyren/disable-enforce && switch=1 && sleep 2
+  install -d /run/nyren && switch=1 && touch /run/nyren/disable-enforce && sleep 2
 fi
 install -d -m 0755 /etc/nyren /var/lib/nyren
 if [ -n "$licence" ]; then

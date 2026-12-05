@@ -55,6 +55,20 @@ impl CrateContain {
             let _ = tx.send([event.into(), unit.into(), incident.into()]);
         }
     }
+
+    /// Absorbs a related process into an open PID-ONLY incident, holding it on its own pid
+    /// (see [`contain::Contain::hold_also`]). Always pid-only: the recorded group is contained
+    /// per-process, so a sibling's own unit is never used as a freeze scope here. The daemon
+    /// calls this on the local detection path only, never from the network.
+    pub fn hold_also(&mut self, incident_id: &str, t: &Target) -> Result<String, String> {
+        let t = contain::Target {
+            pid: t.pid,
+            comm: t.comm.clone(),
+            unit: None,
+            start: t.start,
+        };
+        self.inner.hold_also(incident_id, &t).map_err(|e| e.0)
+    }
 }
 
 /// Runs only a regular file owned by root and not accessible to group or others: the path

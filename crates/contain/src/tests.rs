@@ -283,6 +283,10 @@ impl Fx {
         self.c.act(incident, v, t.as_ref())
     }
 
+    fn hold_also(&mut self, incident: &str, t: Target) -> Result<String, Error> {
+        self.c.hold_also(incident, &t)
+    }
+
     /// Runs `f` and asserts a refusal with no signal sent, no file written and no spawn.
     fn refused(&mut self, f: impl FnOnce(&mut Self) -> Result<String, Error>) -> String {
         let (tree, seen) = (snapshot(&self.root), self.events().len());
@@ -1965,6 +1969,126 @@ fn a_hung_stop_unit_times_out_refreezes_and_keeps_the_target() {
     assert_eq!(fx.knob(EVIL), "1");
     // The entry is kept, so a later kill still works.
     assert!(fx.act(Verdict::Kill, "i1", None).is_ok());
+}
+
+// --- sibling holds (pid-only incidents) ---
+
+#[test]
+fn hold_also_freezes_a_sibling_and_thaw_resumes_both() {
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    let r = fx.hold_also("i1", pid_t(501, "xmrig"));
+    assert!(r.as_ref().is_ok_and(|d| d.contains("held sibling")), "{r:?}");
+    assert_eq!(fx.sent(), [Open(500), Sig(500, Stop), Open(501), Sig(501, Stop)]);
+    // Thawing the incident resumes the primary AND the sibling — neither is left stopped.
+    assert!(fx.act(Verdict::Thaw, "i1", None).is_ok());
+    assert_eq!(
+        fx.sent(),
+        [
+            Open(500),
+            Sig(500, Stop),
+            Open(501),
+            Sig(501, Stop),
+            Sig(500, Cont),
+            Sig(501, Cont),
+            Close(500),
+            Close(501),
+        ]
+    );
+    fx.refused(|fx| fx.act(Verdict::Thaw, "i1", None));
+}
+
+#[test]
+fn hold_also_then_kill_kills_both() {
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    assert!(fx.hold_also("i1", pid_t(501, "xmrig")).is_ok());
+    let r = fx.act(Verdict::Kill, "i1", None);
+    assert!(r.as_ref().is_ok_and(|d| d.contains("2 pid(s)")), "{r:?}");
+    // Both are SIGKILLed before either is waited on, then both are reaped.
+    assert_eq!(
+        fx.sent(),
+        [
+            Open(500),
+            Sig(500, Stop),
+            Open(501),
+            Sig(501, Stop),
+            Sig(500, Kill),
+            Sig(501, Kill),
+            Wait(500),
+            Wait(501),
+            Close(500),
+            Close(501),
+        ]
+    );
+}
+
+#[test]
+fn hold_also_on_a_unit_incident_is_a_noop() {
+    // A unit freeze holds the whole cgroup already, so a sibling needs no per-pid hold.
+    let mut fx = Fx::new();
+    fx.unit(EVIL, "0");
+    assert!(fx.freeze("i1", unit_t(EVIL)).is_ok());
+    fx.proc(501, "xmrig", None);
+    let r = fx.hold_also("i1", pid_t(501, "xmrig"));
+    assert!(r.as_ref().is_ok_and(|d| d.contains("cgroup already covers")), "{r:?}");
+    // No new freeze: only the original open of the unit's probe pid, if any.
+    assert!(!fx.sent().iter().any(|e| matches!(e, Sig(501, _) | Open(501))));
+}
+
+#[test]
+fn hold_also_refuses_a_pid_another_incident_holds() {
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    assert!(fx.freeze("i2", pid_t(501, "xmrig")).is_ok());
+    // 501 belongs to i2: i1 must not also claim it.
+    let r = fx.refused(|fx| fx.hold_also("i1", pid_t(501, "xmrig")));
+    assert!(r.contains("already held under incident"), "{r}");
+    // Re-holding a pid the same incident already holds is a no-op, not a second SIGSTOP.
+    let before = fx.sent().len();
+    assert!(fx.hold_also("i1", pid_t(500, "xmrig")).is_ok());
+    assert_eq!(fx.sent().len(), before);
+}
+
+#[test]
+fn a_sibling_survives_its_primarys_exit_and_is_still_thawed() {
+    // The originally-frozen process exits before the verdict; the absorbed sibling must not be
+    // left stopped — a verdict on the incident still reaches it.
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    assert!(fx.hold_also("i1", pid_t(501, "xmrig")).is_ok());
+    // Primary 500 is gone by the time the thaw arrives.
+    fx.dead.borrow_mut().insert(500);
+    let r = fx.act(Verdict::Thaw, "i1", None);
+    assert!(r.is_ok(), "{r:?}");
+    // The sibling is promoted to primary and resumed; the dead primary gets no signal.
+    let sent = fx.sent();
+    assert!(sent.contains(&Sig(501, Cont)), "{sent:?}");
+    assert!(!sent.contains(&Sig(500, Cont)), "{sent:?}");
+    fx.refused(|fx| fx.act(Verdict::Thaw, "i1", None));
+}
+
+#[test]
+fn an_incident_is_stale_only_once_every_held_pid_is_gone() {
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    assert!(fx.hold_also("i1", pid_t(501, "xmrig")).is_ok());
+    // Primary gone, sibling alive: not stale, the kill still lands on the sibling.
+    fx.dead.borrow_mut().insert(500);
+    assert!(fx.act(Verdict::Kill, "i1", None).is_ok());
+    assert!(fx.sent().contains(&Sig(501, Kill)));
+    // Now everything is gone: a fresh incident sees nothing to act on.
+    fx.refused(|fx| fx.act(Verdict::Kill, "i1", None));
 }
 
 // --- echoing hostile text ---

@@ -318,8 +318,10 @@ enum Held {
     /// A unit's cgroup directory and its inode at the freeze: a unit stopped or restarted
     /// gets a new (or no) cgroup.
     Unit(PathBuf, u64),
-    /// A pid and, when known, its start time: a reused pid is another process.
-    Pid(u32, Option<u64>),
+    /// One or more SIGSTOP'd pids, each with its start time when known (a reused pid is
+    /// another process). `[0]` is the original target; later entries are siblings absorbed
+    /// into this incident while it was open (pid-only mode, where no cgroup covers them).
+    Pid(Vec<(u32, Option<u64>)>),
     Nothing,
 }
 
@@ -336,7 +338,7 @@ impl Incident {
                     Err(_) => Held::Nothing,
                 }
             }
-            (true, None, Some(pid)) if pid > 0 => Held::Pid(pid as u32, target.start),
+            (true, None, Some(pid)) if pid > 0 => Held::Pid(vec![(pid as u32, target.start)]),
             _ => Held::Nothing,
         };
         let pid = target.pid.filter(|p| *p > 0).map(|p| p as u32);
@@ -363,6 +365,25 @@ impl Incident {
         self.pid.is_some_and(alive) || self.last.get().elapsed() < DRY_RUN_WINDOW
     }
 
+    /// This incident holds its processes by pid (SIGSTOP), not through a unit's cgroup: a
+    /// later related process is not covered by any freeze, so it must be held on its own pid.
+    fn pid_hold(&self) -> bool {
+        matches!(self.held, Held::Pid(_))
+    }
+
+    /// Records a sibling absorbed into a pid-only incident, so this incident's tamper
+    /// re-assert covers its pid too. The executor already holds it under the same id.
+    fn absorb_pid(&mut self, pid: u32, start: Option<u64>) {
+        if let Held::Pid(pids) = &mut self.held
+            && !pids.iter().any(|(p, _)| *p == pid)
+        {
+            pids.push((pid, start));
+        }
+        if !self.members.contains(&pid) {
+            self.members.push(pid);
+        }
+    }
+
     /// Something of it is still frozen: the same unit instance with its cgroup frozen, or
     /// the stopped pid.
     fn frozen(&self) -> bool {
@@ -371,13 +392,14 @@ impl Incident {
                 fs::metadata(dir).is_ok_and(|m| m.ino() == *ino)
                     && fs::read_to_string(dir.join("cgroup.freeze")).is_ok_and(|f| f.trim() == "1")
             }
-            Held::Pid(pid, start) => {
+            // Still frozen while ANY held pid (the target or an absorbed sibling) is stopped.
+            Held::Pid(pids) => pids.iter().any(|(pid, start)| {
                 same_process(*pid, *start)
                     && fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
                         s.rsplit_once(") ")
                             .is_some_and(|(_, rest)| rest.starts_with('T') || rest.starts_with('t'))
                     })
-            }
+            }),
             Held::Nothing => false,
         }
     }
@@ -411,13 +433,15 @@ impl Incident {
                     (!now.starts_with(dir)).then(|| Undone::MovedOut(dir.clone(), pid))
                 })
             }
-            Held::Pid(pid, start) => {
+            // The first held pid (target or absorbed sibling) that is the same process but
+            // running again: someone resumed our SIGSTOP. One per tick; the next catches the rest.
+            Held::Pid(pids) => pids.iter().find_map(|(pid, start)| {
                 if !same_process(*pid, *start) {
                     return None;
                 }
                 let state = proc_state(*pid)?;
                 (!matches!(state, 'T' | 't' | 'Z' | 'X')).then_some(Undone::Resumed(*pid))
-            }
+            }),
             Held::Nothing => None,
         }
     }
@@ -1243,11 +1267,51 @@ impl Out {
         }
     }
 
+    /// Holds a related process on its own pid under a pid-only incident (SIGSTOP via the
+    /// shared executor, so the incident's thaw/kill/stop_unit reach it). True if it is now held.
+    fn hold_sibling(&self, c: &Candidate, inc: &str) -> bool {
+        // Always pid-only: the group it joins is contained per-process, whatever unit it names.
+        let target = Target {
+            pid: Some(c.target.pid as i32),
+            comm: Some(c.target.comm.clone()),
+            unit: None,
+            start: c.target.start,
+        };
+        match self.contain.lock().unwrap().hold_also(inc, &target) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!(
+                    "nyrend: related pid {} not held on its own pid ({e}); resuming it",
+                    c.target.pid
+                );
+                false
+            }
+        }
+    }
+
     /// A later candidate in a tree with an open incident goes up as part of that incident.
     fn related(&self, c: &Candidate, inc: &str) {
-        // Its tree's freeze (a unit's cgroup) holds it now, or it was a pid freeze of the
-        // parent alone: either way our pause ends here.
-        self.unhold(c.target.pid, true, "attached to an incident");
+        // In unit mode the incident's cgroup already holds this process, so we resume our
+        // pre-verdict SIGSTOP. In pid-only mode nothing but that SIGSTOP holds it, so resuming
+        // it would let a second process run unjudged (the gap): freeze it on its own pid under
+        // the same incident instead, and record it so thaw/kill/stop_unit and tamper re-assert
+        // cover every held pid. Only a process in the same recorded group (window root) reaches
+        // here, which is what the incident is allowed to absorb.
+        let pid_only = matches!(
+            self.trees.lock().unwrap().get(&c.window.root),
+            Some(Tree::Open(i)) if i.id == inc && i.pid_hold()
+        );
+        if pid_only && self.hold_sibling(c, inc) {
+            if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root)
+                && i.id == inc
+            {
+                i.absorb_pid(c.target.pid, c.target.start);
+            }
+            // Keep the SIGSTOP; drop only the pre-verdict hold so expire_holds never resumes it.
+            self.unhold(c.target.pid, false, "held on its own pid in the incident");
+        } else {
+            self.unhold(c.target.pid, true, "attached to an incident");
+        }
         if self.print {
             println!(
                 "related rule={} pid={} incident={inc}",
@@ -2770,6 +2834,76 @@ mod tests {
 
         assert_eq!(related(&out), 1);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Whether `pid` is currently stopped (`T`/`t` in `/proc/<pid>/stat`).
+    fn stopped(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            s.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('T') || rest.starts_with('t'))
+        })
+    }
+
+    /// A pid-only candidate (no unit) whose tree key is `root`.
+    fn pid_candidate(pid: u32, root: &str, start: Option<u64>) -> Candidate {
+        let mut c = candidate(pid);
+        c.target.comm = "sleep".into();
+        c.target.unit = None;
+        c.target.start = start;
+        c.window.root = root.into();
+        c
+    }
+
+    /// A pid-only incident that holds the primary must hold a later related process on ITS OWN
+    /// pid — not resume it — and a thaw of the incident must then resume every held pid. On the
+    /// unfixed daemon the sibling was resumed (left running, unjudged); this asserts it is held.
+    #[test]
+    fn a_related_process_in_pid_mode_is_held_then_thawed_with_the_incident() {
+        let mut primary = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut sibling = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (pp, sp) = (primary.id(), sibling.id());
+        let pstart = crate::enrich::proc_start(pp);
+        let sstart = crate::enrich::proc_start(sp);
+        let out = out();
+        let root = "pid:1234";
+        let ptarget = Target {
+            pid: Some(pp as i32),
+            comm: Some("sleep".into()),
+            unit: None,
+            start: pstart,
+        };
+        // Freeze the primary in the shared executor, then open its pid-only incident.
+        out.contain.lock().unwrap().freeze("inc-sib", &ptarget).unwrap();
+        out.open(root, "inc-sib", &ptarget, true);
+
+        // A related process arrives: absorbed, and held on its own pid.
+        assert!(out.enter(pid_candidate(sp, root, sstart)).is_none());
+        assert_eq!(related(&out), 1);
+        assert!(stopped(sp), "the related process must be held, not left running");
+        // Recorded on the incident so tamper re-assert covers it.
+        match out.trees.lock().unwrap().get(root) {
+            Some(Tree::Open(i)) => assert!(
+                matches!(&i.held, Held::Pid(pids) if pids.iter().any(|(p, _)| *p == sp)),
+                "sibling pid not recorded on the incident",
+            ),
+            _ => panic!("incident gone"),
+        }
+
+        // Thawing the incident resumes both held pids.
+        out.contain
+            .lock()
+            .unwrap()
+            .act("inc-sib", nyren_uplink::Verdict::Thaw, None)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (stopped(pp) || stopped(sp)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!stopped(pp) && !stopped(sp), "thaw must resume both pids");
+        let _ = primary.kill();
+        let _ = sibling.kill();
+        let _ = primary.wait();
+        let _ = sibling.wait();
     }
 
     /// A held unit whose freeze someone wrote back to 0 is re-frozen on the second tick that

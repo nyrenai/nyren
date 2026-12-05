@@ -72,7 +72,7 @@ pub struct JudgeConfig {
     pub summary_tokens: usize,
 }
 
-/// The default threshold, set for the default model (Granite 4.0 350M).
+/// The threshold for a model with no entry of its own in `decide::model_threshold`.
 fn default_threshold() -> f64 {
     0.9
 }

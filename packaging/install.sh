@@ -13,17 +13,23 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || exec sudo NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@"
 
 here=$(cd "$(dirname "$0")" && pwd)
+die() { echo "install.sh: $*" >&2; exit 1; }
 profile=strict
 profile_given=
 self_protect=
 licence=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile) profile=$2; profile_given=1; shift 2 ;;
+    --profile) [ $# -ge 2 ] || die "--profile needs a name"; profile=$2; profile_given=1; shift 2 ;;
     --self-protect) self_protect=1; shift ;;
-    --licence|--license) licence=$2; shift 2 ;;
+    --licence|--license) [ $# -ge 2 ] || die "$1 needs a key"; licence=$2; shift 2 ;;
+    -?*) die "unknown option $1" ;;
     *) break ;;
   esac
+done
+[ $# -le 2 ] || die "too many arguments: options go before the model and the control plane"
+for arg in "$@"; do
+  case "$arg" in -?*) die "options go before the model and the control plane: $arg" ;; esac
 done
 default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf
 model=${1:-}
@@ -33,10 +39,8 @@ if [ -z "$profile_given" ] && systemctl cat ascii-agent.service >/dev/null 2>&1;
   profile=boat
   echo "Boat agent detected and no --profile given: using the boat profile (--profile <name> picks another)."
 fi
-if [ ! -f "$here/profiles/$profile.toml" ]; then
-  echo "install.sh: unknown profile '$profile': $here/profiles/$profile.toml does not exist" >&2
-  exit 1
-fi
+case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
+[ -f "$here/profiles/$profile.toml" ] || die "unknown profile '$profile': $here/profiles/$profile.toml does not exist"
 
 # A running nyrend freezes whoever writes its files and, with --enforce, refuses the stop signal,
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
@@ -104,4 +108,4 @@ fi
 systemctl daemon-reload
 systemctl restart nyrend
 [ -n "$switch" ] && rm -f /run/nyren/disable-enforce
-systemctl --no-pager status nyrend | head -n 5
+systemctl --no-pager --lines=0 status nyrend

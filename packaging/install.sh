@@ -6,7 +6,9 @@
 # or boat on a Boat sandbox (ascii-agent.service).
 # --self-protect turns on BPF-LSM self-protection (--enforce) and adds bpf to the kernel's LSM list.
 # The model defaults to Granite 4.0 350M Q4_K_M, downloaded from the vendor when no model is installed yet.
-# A model given here always replaces the installed one.
+# A model given here always replaces the installed one; --model-sha256 <hex> checks it first.
+# The model keeps its file name under /var/lib/nyren (nyrend picks its default threshold by that name)
+# and NYREN_MODEL in /etc/nyren/nyrend.env points at it.
 # Set NYREN_NO_START=1 to enable the unit without starting it (image builds).
 set -euo pipefail
 
@@ -17,15 +19,18 @@ profile=strict
 profile_given=
 self_protect=
 licence=
+model_sha256=
 while [ $# -gt 0 ]; do
   case "$1" in
     --profile) profile=$2; profile_given=1; shift 2 ;;
     --self-protect) self_protect=1; shift ;;
     --licence|--license) licence=$2; shift 2 ;;
+    --model-sha256) model_sha256=$2; shift 2 ;;
     *) break ;;
   esac
 done
-default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/main/granite-4.0-350m-Q4_K_M.gguf
+default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q4_K_M.gguf
+default_model_sha256=771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52
 model=${1:-}
 control_plane=${2:-}
 
@@ -53,19 +58,35 @@ fi
 install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
 install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 
-if [ -z "$model" ] && [ ! -s /var/lib/nyren/model.gguf ]; then
-  model=$default_model
-fi
-case "$model" in
-  '') ;;
-  http://*|https://*)
-    curl -fsSL -o /var/lib/nyren/model.gguf.part "$model"
-    mv /var/lib/nyren/model.gguf.part /var/lib/nyren/model.gguf
-    ;;
-  *) install -m 0644 "$model" /var/lib/nyren/model.gguf ;;
-esac
-
 [ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
+installed=$(sed -n 's/^NYREN_MODEL=//p' /etc/nyren/nyrend.env | tail -n 1)
+if [ -z "$model" ] && { [ -z "$installed" ] || [ ! -s "$installed" ]; }; then
+  model=$default_model
+  model_sha256=$default_model_sha256
+fi
+if [ -n "$model" ]; then
+  name=${model%%[?#]*}
+  name=${name##*/}
+  case "$name" in ''|.*|*[!A-Za-z0-9._-]*) name=model.gguf ;; esac
+  dest=/var/lib/nyren/$name
+  case "$model" in
+    http://*|https://*) curl -fsSL -o "$dest.part" "$model" ;;
+    *) install -m 0644 "$model" "$dest.part" ;;
+  esac
+  if [ -n "$model_sha256" ] && ! echo "$model_sha256  $dest.part" | sha256sum -c --status; then
+    rm -f "$dest.part"
+    echo "install.sh: $model does not match sha256 $model_sha256, model not installed" >&2
+    exit 1
+  fi
+  mv "$dest.part" "$dest"
+  if grep -q '^NYREN_MODEL=' /etc/nyren/nyrend.env; then
+    sed -i "s|^NYREN_MODEL=.*|NYREN_MODEL=$dest|" /etc/nyren/nyrend.env
+  else
+    echo "NYREN_MODEL=$dest" >> /etc/nyren/nyrend.env
+  fi
+  case "$installed" in /var/lib/nyren/?*) [ "$installed" = "$dest" ] || rm -f "$installed" ;; esac
+fi
+
 # Without an address, an existing file is left as it is.
 if [ -n "$control_plane" ]; then
   if grep -q "^NYREN_CONTROL_PLANE=" /etc/nyren/nyrend.env; then

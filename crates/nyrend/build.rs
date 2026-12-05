@@ -25,8 +25,10 @@ fn main() {
             if key.trim() != "channel" {
                 return None;
             }
-            let value = value.trim().strip_prefix('"')?;
-            Some(value[..value.find('"')?].to_owned())
+            let value = value.trim();
+            let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let value = &value[1..];
+            Some(value[..value.find(quote)?].to_owned())
         })
         .expect("channel in nyren-ebpf/rust-toolchain.toml");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());

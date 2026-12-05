@@ -2,7 +2,7 @@
 
 The nyren daemon. Linux only, runs as root.
 
-The default build does not touch eBPF. To build and embed the kernel programs from `crates/nyren-ebpf` (needs `rustup toolchain install nightly --component rust-src` and `cargo install bpf-linker`):
+The default build does not touch eBPF. To build and embed the kernel programs from `crates/nyren-ebpf` (needs the nightly named in `crates/nyren-ebpf/rust-toolchain.toml` with `rust-src`, and `bpf-linker`; `packaging/build.sh` installs both):
 
 ```sh
 cargo build --release -p nyrend --features bpf

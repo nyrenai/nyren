@@ -371,26 +371,41 @@ impl Incident {
         matches!(self.held, Held::Pid(_))
     }
 
-    /// `pid` is already one of this incident's held pids (the executor holds it under this id).
-    fn held_pid(&self, pid: u32) -> bool {
-        matches!(&self.held, Held::Pid(pids) if pids.iter().any(|(p, _)| *p == pid))
+    /// The candidate `(pid, start)` is already one of this incident's held pids — the SAME
+    /// process, not just the same pid number. A pid reused since (different start) is NOT held,
+    /// so it is adopted fresh rather than skipped.
+    fn held_pid(&self, pid: u32, start: Option<u64>) -> bool {
+        matches!(&self.held, Held::Pid(pids)
+            if pids.iter().any(|(p, s)| *p == pid && *s == start && same_process(pid, *s)))
+    }
+
+    /// Some held pid is still the SAME live process at `pid`; a recycled pid does not count.
+    fn holds_live_pid(&self, pid: u32) -> bool {
+        matches!(&self.held, Held::Pid(pids)
+            if pids.iter().any(|(p, s)| *p == pid && same_process(pid, *s)))
     }
 
     /// Live held pids: the primary and absorbed siblings whose process is still present.
     fn live_held(&self) -> usize {
         match &self.held {
-            Held::Pid(pids) => pids.iter().filter(|(p, _)| alive(*p)).count(),
+            Held::Pid(pids) => pids
+                .iter()
+                .filter(|(p, s)| same_process(*p, *s) && alive(*p))
+                .count(),
             _ => 0,
         }
     }
 
-    /// Records a sibling absorbed into a pid-only incident, so this incident's tamper
-    /// re-assert covers its pid too. The executor already holds it under the same id.
+    /// Records a sibling absorbed into a pid-only incident, so this incident's tamper re-assert
+    /// covers its pid too (the executor already holds it under the same id). Exited or recycled
+    /// entries are dropped first, so the list stays bounded by the live count and a reused pid
+    /// cannot linger as a stale "held" entry.
     fn absorb_pid(&mut self, pid: u32, start: Option<u64>) {
-        if let Held::Pid(pids) = &mut self.held
-            && !pids.iter().any(|(p, _)| *p == pid)
-        {
-            pids.push((pid, start));
+        if let Held::Pid(pids) = &mut self.held {
+            pids.retain(|(p, s)| same_process(*p, *s) && alive(*p));
+            if !pids.iter().any(|(p, _)| *p == pid) {
+                pids.push((pid, start));
+            }
         }
         if !self.members.contains(&pid) {
             self.members.push(pid);
@@ -1145,13 +1160,15 @@ impl Out {
         }
     }
 
-    /// `pid` is held on its own pid by some open pid-only incident.
+    /// The SAME live process at `pid` is held on its own pid by some open pid-only incident. A
+    /// pid reused by a new process does NOT count, so a later candidate that happens to reuse an
+    /// old incident's pid still has its own pre-verdict stop resumed on expiry.
     fn held_in_incident(&self, pid: u32) -> bool {
         self.trees
             .lock()
             .unwrap()
             .values()
-            .any(|t| matches!(t, Tree::Open(i) if i.held_pid(pid)))
+            .any(|t| matches!(t, Tree::Open(i) if i.holds_live_pid(pid)))
     }
 
     /// The candidate back if it is the first in its tree (now pending); otherwise it is
@@ -1342,10 +1359,13 @@ impl Out {
         // cap) — it stays SIGSTOP'd and must never be resumed. `live_held` (not the ever-growing
         // member list) feeds the cap, so exited siblings free their slot.
         let (adopt, already) = match self.trees.lock().unwrap().get(&c.window.root) {
-            Some(Tree::Open(i)) if i.id == inc && i.pid_hold() => (
-                i.live_held() < Self::MAX_HELD_PER_INCIDENT || i.held_pid(c.target.pid),
-                i.held_pid(c.target.pid),
-            ),
+            Some(Tree::Open(i)) if i.id == inc && i.pid_hold() => {
+                let already = i.held_pid(c.target.pid, c.target.start);
+                (
+                    i.live_held() < Self::MAX_HELD_PER_INCIDENT || already,
+                    already,
+                )
+            }
             _ => (false, false),
         };
         // Take the pre-verdict hold off the books FIRST (keeping the SIGSTOP), so the 1-second

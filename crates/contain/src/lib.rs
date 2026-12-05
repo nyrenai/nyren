@@ -721,13 +721,24 @@ impl<P: Pidfds> Contain<P> {
                     write_knob(&knob(&self.cfg.cgroup_root, unit, "cgroup.freeze"), b"0")
                         .map_err(|e| format!("thaw failed: {e}"))?;
                 } else {
-                    // Resume the primary and every absorbed sibling, best-effort: a SIGCONT that
-                    // fails means that process exited (it is not stopped, so nothing to resume),
-                    // including a primary reaped after the stale check above. Not resuming the
-                    // rest because one is gone would strand them with no record left to thaw.
+                    // Resume the primary and every absorbed sibling. A SIGCONT that fails only
+                    // because the process has exited is fine (nothing to resume) — so one reaped
+                    // pid never strands the rest — but a SIGCONT that fails while the process is
+                    // still there (e.g. EPERM) is a real failure: keep the record so the verdict
+                    // can be retried, rather than report success with a process left stopped.
                     h.fd.as_ref().ok_or("refused: no held pidfd")?;
+                    let mut stuck = false;
                     for fd in h.fd.iter().chain(h.extra.iter().map(|(_, fd)| fd)) {
-                        let _ = self.pidfds.send(fd, Signal::Cont);
+                        if self.pidfds.send(fd, Signal::Cont).is_err()
+                            && self.pidfds.send(fd, Signal::Probe).is_ok()
+                        {
+                            stuck = true;
+                        }
+                    }
+                    if stuck {
+                        return Err(format!(
+                            "thaw: a held process could not be resumed; incident {qi} kept"
+                        ));
                     }
                 }
                 self.held.remove(incident);

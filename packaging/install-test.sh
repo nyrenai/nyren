@@ -28,13 +28,17 @@ stub_sha=$(printf 'GGUF%s\n' "$default_model" | sha256sum | cut -d' ' -f1)
 sed -i "s/^default_model_sha256=.*/default_model_sha256=$stub_sha/" "$pkg/install.sh"
 
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$stubs/$1"; chmod +x "$stubs/$1"; }
-stub pgrep '[ -n "${STUB_RUNNING:-}" ]'
+stub pgrep '[ -n "${STUB_RUNNING:-}" ] && echo "${STUB_PID:-4242}"'
 stub update-grub 'echo "update-grub $*" >> "$LOG"'
 stub systemd-detect-virt '[ -n "${STUB_CONTAINER:-}" ] || { echo none; exit 1; }; echo "$STUB_CONTAINER"'
 sys=$work/sys
 mkdir -p "$sys/kernel/btf" "$sys/kernel/security"
 echo BTF > "$sys/kernel/btf/vmlinux"
 echo lockdown,capability,landlock,yama,apparmor > "$sys/kernel/security/lsm"
+# An empty /proc fixture so the held-state preflight finds no stopped pids unless a test adds one; a test
+# points NYREN_PROC at its own fixture to drive the check.
+procfix=$work/proc
+mkdir -p "$procfix"
 mkdir -p /etc/default
 [ -e /etc/default/grub ] || touch /etc/default/grub
 # systemctl show -p FragmentPath --value ascii-agent.service: the unit file on a Boat sandbox (STUB_BOAT=1),
@@ -44,6 +48,10 @@ cat > "$stubs/systemctl" <<'EOF'
 if [ -n "${STUB_CHROOT:-}" ]; then echo "Running in chroot, ignoring command '$1'" >&2; exit 0; fi
 if [ "$*" = "show -p FragmentPath --value ascii-agent.service" ]; then
   [ -z "${STUB_BOAT:-}" ] || echo "$STUB_UNIT"
+  exit 0
+fi
+if [ "$*" = "show -p MainPID --value nyrend.service" ]; then
+  echo "${STUB_MAINPID:-0}"
   exit 0
 fi
 echo "systemctl $*" >> "$LOG"
@@ -71,7 +79,7 @@ run() {
   shift
   : > "$log"
   code=0
-  out=$(env PATH="$stubs:$PATH" LOG="$log" NYREN_NO_START=1 NYREN_SYSFS="$sys" NYREN_KERNEL=6.8.0-49-generic \
+  out=$(env PATH="$stubs:$PATH" LOG="$log" NYREN_NO_START=1 NYREN_SYSFS="$sys" NYREN_PROC="$procfix" NYREN_KERNEL=6.8.0-49-generic \
     NYREN_RUN_SYSTEMD="$work/run-systemd" STUB_UNIT="$work/ascii-agent.service" "${env[@]}" bash "$pkg/install.sh" "$@" 2>&1) || code=$?
 }
 
@@ -292,6 +300,78 @@ check "an empty model argument keeps the model and sets the control plane" '[ "$
 sed -i '/^NYREN_CONTROL_PLANE=/d' /etc/nyren/nyrend.env
 run -- "" keep:2
 check "a control plane is appended when the line is missing" 'grep -qx NYREN_CONTROL_PLANE=keep:2 /etc/nyren/nyrend.env'
+
+# --- held-state pre-restart check (before v0.1.4, a restart would strand held processes) ---
+heldsys=$work/heldsys
+mkdir -p "$heldsys/kernel/btf" "$heldsys/kernel/security" "$heldsys/fs/cgroup/system.slice/evil.service" "$heldsys/fs/cgroup/machine.slice/nested.scope/leaf"
+cp "$sys/kernel/btf/vmlinux" "$heldsys/kernel/btf/vmlinux"
+cp "$sys/kernel/security/lsm" "$heldsys/kernel/security/lsm"
+echo 1 > "$heldsys/fs/cgroup/system.slice/evil.service/cgroup.freeze"
+echo 0 > "$heldsys/fs/cgroup/machine.slice/nested.scope/leaf/cgroup.freeze"
+# Fixtures for the skip rule: the installer-managed binary (NYREN_BIN) and the held-state file (NYREN_STATE).
+binver=$work/nyrend-bin
+set_bin_version() { printf '#!/bin/sh\necho "nyrend %s"\n' "$1" > "$binver"; chmod +x "$binver"; }
+statefile=$work/held.state; : > "$statefile"
+
+clean
+run NYREN_SYSFS="$heldsys" --
+check "held-state: a frozen system.slice cgroup blocks the install, names it, writes nothing" '[ "$code" = 1 ] && grep -q "frozen cgroup system.slice/evil.service" <<< "$out" && nothing_written'
+clean
+run NYREN_SYSFS="$heldsys" -- --force
+check "held-state: --force installs despite a held hold" '[ "$code" = 0 ] && [ -e /usr/local/bin/nyrend ]'
+clean
+run NYREN_SYSFS="$heldsys" -- --skip-preflight
+check "held-state: --skip-preflight bypasses the check" '[ "$code" = 0 ] && [ -e /usr/local/bin/nyrend ]'
+clean
+run NYREN_SYSFS="$heldsys" -- --check
+check "held-state: --check reports the held hold and writes nothing" '[ "$code" = 1 ] && grep -q "frozen cgroup" <<< "$out" && nothing_written'
+# A frozen cgroup OUTSIDE system.slice (a scope, a nested slice) is still caught: the scan is the whole tree.
+clean
+printf '0' > "$heldsys/fs/cgroup/system.slice/evil.service/cgroup.freeze"
+echo 1 > "$heldsys/fs/cgroup/machine.slice/nested.scope/leaf/cgroup.freeze"
+run NYREN_SYSFS="$heldsys" --
+check "held-state: a frozen cgroup outside system.slice (nested scope) is caught too" '[ "$code" = 1 ] && grep -q "frozen cgroup machine.slice/nested.scope/leaf" <<< "$out" && nothing_written'
+echo 1 > "$heldsys/fs/cgroup/system.slice/evil.service/cgroup.freeze"
+echo 0 > "$heldsys/fs/cgroup/machine.slice/nested.scope/leaf/cgroup.freeze"
+# Skip rule (no pid / no /proc, no binary executed via a pid): held.state present AND the installer-managed
+# root-owned binary reports >= 0.1.4. Either signal missing/older, or a non-root-owned binary, runs the check.
+clean
+set_bin_version 0.1.4
+run NYREN_SYSFS="$heldsys" NYREN_BIN="$binver" NYREN_STATE="$statefile" --
+check "held-state: held.state + installed binary >= 0.1.4 skips the check (it persists)" '[ "$code" = 0 ] && [ -e /usr/local/bin/nyrend ] && grep -q "scan skipped" <<< "$out"'
+# NYREN_FORCE_SCAN runs the scan even when the skip rule would skip (the combined-stale escape hatch).
+clean
+set_bin_version 0.1.4
+run NYREN_FORCE_SCAN=1 NYREN_SYSFS="$heldsys" NYREN_BIN="$binver" NYREN_STATE="$statefile" --
+check "held-state: NYREN_FORCE_SCAN=1 runs the scan despite a skip-eligible daemon (blocks)" '[ "$code" = 1 ] && grep -q "frozen cgroup" <<< "$out" && nothing_written'
+clean
+set_bin_version 0.1.3
+run NYREN_SYSFS="$heldsys" NYREN_BIN="$binver" NYREN_STATE="$statefile" --
+check "held-state: a pre-0.1.4 installed binary runs the check despite held.state (blocks)" '[ "$code" = 1 ] && grep -q "frozen cgroup" <<< "$out" && nothing_written'
+clean
+set_bin_version 0.1.4
+run NYREN_SYSFS="$heldsys" NYREN_BIN="$binver" NYREN_STATE="$work/no-such-state" --
+check "held-state: a 0.1.4 binary but NO held.state runs the check (stale/absent state is not trusted)" '[ "$code" = 1 ] && grep -q "frozen cgroup" <<< "$out" && nothing_written'
+clean
+set_bin_version 0.1.4
+chown 1000:1000 "$binver" 2>/dev/null || true
+run NYREN_SYSFS="$heldsys" NYREN_BIN="$binver" NYREN_STATE="$statefile" --
+check "held-state: a non-root-owned binary is not executed; the check runs" '[ "$code" = 1 ] && grep -q "frozen cgroup" <<< "$out" && nothing_written'
+chown 0:0 "$binver" 2>/dev/null || true
+
+heldproc=$work/heldproc
+mkdir -p "$heldproc/4242"
+printf '4242 (xmrig) T 1 0 0 0 0\n' > "$heldproc/4242/stat"
+clean
+run NYREN_PROC="$heldproc" --
+check "held-state: a group-stopped (state T) process blocks the install and names it" '[ "$code" = 1 ] && grep -q "stopped process 4242 (xmrig)" <<< "$out" && nothing_written'
+clean
+mkdir -p "$heldproc/4243"
+printf '4243 (bash) t 1 0 0 0 0\n' > "$heldproc/4243/stat"
+# A ptrace-stopped (lowercase t) process is a debugger's hold, not ours: it alone must not block.
+rm -rf "$heldproc/4242"
+run NYREN_PROC="$heldproc" --
+check "held-state: a ptrace-stopped (t) process does not block" '[ "$code" = 0 ] && [ -e /usr/local/bin/nyrend ]'
 
 rm -rf "$work"
 [ "$fail" = 0 ] && echo "install-test: all passed"

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Install nyrend on Ubuntu 24.04 and start it. Idempotent.
-# usage: sudo ./install.sh [--check] [--skip-preflight] [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
+# usage: sudo ./install.sh [--check] [--skip-preflight] [--force] [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
 # Before writing anything it checks that this host can run nyrend (BTF, kernel 5.8 or later, not
 # in a container) and, with --self-protect, that grub can take the LSM list; on a failure it writes
 # nothing and says what is missing. --check runs only those checks. --skip-preflight is for image
 # builds only (packaging/image.sh), where the running kernel is not the target's.
+# If the nyrend installed here is from before v0.1.4 (it keeps no held state across a restart) and is holding
+# processes, restarting it here would strand them; the preflight stops and names what it found so you resolve
+# it from the console first. --force restarts anyway. A v0.1.4+ daemon persists and re-adopts, so the check is
+# skipped (decided from held.state plus the installed binary's --version).
 # --licence (or --license) writes the key to /etc/nyren/licence.env (0600); a re-run without it keeps that file.
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).
@@ -31,6 +35,7 @@ licence=
 model_sha256=
 check_only=
 preflight=1
+force=
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
@@ -38,6 +43,7 @@ while [ $# -gt 0 ]; do
     --self-protect) self_protect=1; shift ;;
     --check) check_only=1; shift ;;
     --skip-preflight) preflight=; shift ;;
+    --force) force=1; shift ;;
     --licence|--license) [ $# -ge 2 ] || die "$1 needs a key"; licence=$2; shift 2 ;;
     --model-sha256) [ $# -ge 2 ] || die "--model-sha256 needs a checksum"; model_sha256=$2; shift 2 ;;
     -?*) die "unknown option $1" ;;
@@ -66,11 +72,75 @@ if [ -z "$profile_given" ] && boat_agent; then
   profile=boat
   echo "Boat agent detected and no --profile given: using the boat profile (--profile <name> picks another)."
 fi
+
+# Whether a restart here is safe because the daemon keeps its held state across one (v0.1.4+ persists and
+# re-adopts). Decided from two DURABLE, local signals, executing NOTHING reached through a pid or /proc (a
+# process could spoof a name, and a pid can be reused — never exec a binary found that way as root):
+#   1. the held-state file exists (only a v0.1.4+ daemon writes it); AND
+#   2. the installer-managed binary at /usr/local/bin/nyrend — root-owned, so safe to run — reports >= 0.1.4
+#      (run with a timeout).
+# Both are required, which rules out the two single-stale cases: a held.state left by a daemon since
+# downgraded or removed, and an on-disk binary newer than a still-running older daemon (a half-done upgrade).
+# Accepted residual: if BOTH are stale at once — a prior >= 0.1.4 life left the state file, a downgrade did
+# not remove it, and a binary was then swapped to >= 0.1.4 without a restart — the two agree while both are
+# stale and the check is skipped. That history is outside the installer-managed flow (install.sh checks
+# before it overwrites), and it is the accepted cost of not probing a pid/process (see v0.1.5 residuals).
+daemon_persists() {
+  local bin=${NYREN_BIN:-/usr/local/bin/nyrend} state=${NYREN_STATE:-/var/lib/nyren/held.state} real v
+  [ -z "${NYREN_FORCE_SCAN:-}" ] || return 1 # operator forces the scan to run, never skip
+  [ -e "$state" ] || return 1
+  # Resolve any symlink to the real file, then OWN and EXEC that same path, so the ownership check cannot be
+  # fooled by a root-owned symlink pointing at a non-root target. Only a root-owned binary is executed.
+  real=$(readlink -f "$bin" 2>/dev/null) || return 1
+  [ -n "$real" ] && [ -x "$real" ] || return 1
+  [ "$(stat -c %u "$real" 2>/dev/null)" = 0 ] || return 1
+  v=$(timeout 5 "$real" --version 2>/dev/null) || return 1
+  v=$(printf '%s\n' "$v" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+  [ -n "$v" ] || return 1
+  # v >= 0.1.4 when 0.1.4 sorts first of the two.
+  [ "$(printf '%s\n0.1.4\n' "$v" | sort -V | head -n1)" = 0.1.4 ]
+}
+
+# Processes a running nyrend is holding that a restart would strand: a frozen cgroup (a unit- or scope-mode
+# freeze — nyrend freezes system.slice units, but the scan covers the whole cgroup tree so no slice, scope
+# or nesting can hide one) or a group-stopped process, state T, in any cgroup (a pid-mode SIGSTOP).
+# Over-detects on purpose — a false positive costs a --force, a false negative strands a real hold with
+# nothing left to thaw it. Prints one finding per line (capping the stopped-process list) and returns 0 when
+# it found any. Reads $sysfs / $proc so a test can point them at fixtures. (A pid-mode hold of a process
+# still in uninterruptible sleep D would read D, not T; it is not detected here, and scanning for every D
+# would flag unrelated I/O waits — accepted, and it resolves to T once the I/O completes.)
+held_holds() {
+  local found=() f line rest state pid comm n=0
+  while IFS= read -r f; do
+    [ -r "$f" ] || continue
+    [ "$(cat "$f" 2>/dev/null)" = 1 ] || continue
+    f=${f%/cgroup.freeze}
+    found+=("frozen cgroup ${f#"$sysfs"/fs/cgroup/}")
+  done < <(find "$sysfs/fs/cgroup" -name cgroup.freeze 2>/dev/null)
+  for st in "$proc"/[0-9]*/stat; do
+    line=$(cat "$st" 2>/dev/null) || continue
+    rest=${line##*') '} # the fields after "(comm) "; comm itself may hold spaces or parens
+    state=${rest%% *}
+    [ "$state" = T ] || continue # T is group-stopped (SIGSTOP); t (ptrace-stop) is a debugger's, not ours
+    n=$((n + 1))
+    if [ "$n" -le 5 ]; then
+      pid=${st#"$proc"/}
+      pid=${pid%/stat}
+      comm=${line#*'('}
+      comm=${comm%%')'*}
+      found+=("stopped process $pid ($comm)")
+    fi
+  done
+  [ "$n" -gt 5 ] && found+=("… and $((n - 5)) more stopped process(es)")
+  [ ${#found[@]} -gt 0 ] || return 1
+  printf '%s\n' "${found[@]}"
+}
 case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
 [ -f "$here/profiles/$profile.toml" ] || die "unknown profile '$profile': $here/profiles/$profile.toml does not exist"
 
 # The eBPF programs need the kernel's BTF and ring buffers (5.8); BPF does not load in a container.
 sysfs=${NYREN_SYSFS:-/sys}
+proc=${NYREN_PROC:-/proc}
 kernel=${NYREN_KERNEL:-$(uname -r)}
 lsm_list=
 missing=()
@@ -117,6 +187,27 @@ if [ ${#missing[@]} -gt 0 ]; then
   echo "install.sh: this host cannot run nyrend, nothing was installed:" >&2
   printf '  - %s\n' "${missing[@]}" >&2
   exit 1
+fi
+# A running nyrend from before v0.1.4 keeps no held state across a restart, so the `systemctl restart` below
+# would strand whatever it is holding (frozen cgroups / stopped pids) with no way left to thaw it. A v0.1.4+
+# daemon persists and re-adopts, so that case is safe and skipped (decided from held.state plus the installed binary's own
+# version, not a state file). Stop before writing anything and name what was found, so the operator resolves
+# it from the console first; --force restarts regardless.
+if [ -n "$preflight" ] && [ -z "$force" ]; then
+  if daemon_persists; then
+    # The rare combined-stale case (a downgrade left held.state AND the binary was swapped without a
+    # restart) could skip this wrongly; NYREN_FORCE_SCAN=1 runs the scan regardless (see daemon_persists).
+    echo "install.sh: held-process scan skipped — a v0.1.4+ daemon persists and re-adopts across the restart. Run NYREN_FORCE_SCAN=1 ./install.sh --check to scan anyway."
+  elif holding=$(held_holds); then
+    {
+      echo "install.sh: nyrend is holding processes that restarting it now would strand, and the running"
+      echo "  version does not keep held state across a restart. Found:"
+      echo "$holding" | sed 's/^/  - /'
+      echo "  Resolve these from the nyren console first (thaw or kill the incidents), then re-run install.sh,"
+      echo "  or re-run with --force to restart anyway — that leaves them frozen with nothing to thaw them."
+    } >&2
+    exit 1
+  fi
 fi
 if [ -n "$check_only" ]; then
   echo "install.sh: this host can run nyrend"

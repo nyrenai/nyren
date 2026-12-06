@@ -667,6 +667,24 @@ fn read_boot_id(proc_root: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Read-only, bounded health check of a persisted state file, with none of [`Contain::restore`]'s
+/// side effects. For teardown (`nyrend --release-all`) to validate BEFORE restore can move-aside or
+/// rewrite a corrupt file: `Ok(Some(n))` = absent (n=0) or fully parseable with n records; the
+/// count lets teardown detect a divergent SECOND read by restore (compare to [`Reconcile::records_loaded`]).
+/// `Ok(None)` = present but corrupt (bad header, over the cap, an unparseable line); `Err` =
+/// unreadable. A corrupt file is left untouched, so every rerun aborts identically.
+pub fn state_is_clean(path: &Path) -> io::Result<Option<usize>> {
+    state::state_is_clean(path)
+}
+
+/// Whether a set-aside (`*.corrupt`) state file exists in the state directory — see
+/// [`state::corrupt_aside`]. Teardown (`nyrend --release-all`) refuses while one is present: a
+/// prior load moved a corrupt/unknown state file aside, so holds may exist that are no longer
+/// tracked, and deleting the state directory could strand them. `Ok(Some(path))` names it.
+pub fn corrupt_aside(state_path: &Path) -> io::Result<Option<PathBuf>> {
+    state::corrupt_aside(state_path)
+}
+
 impl Contain {
     pub fn new(cfg: Config) -> Self {
         Self::with_pidfds(cfg, SysPidfds)
@@ -689,6 +707,11 @@ pub struct Reconcile {
     pub dropped: Vec<String>,
     pub moved_aside: Option<PathBuf>,
     pub dropped_lines: usize,
+    /// How many records restore actually READ from the state file (`loaded.records.len()`). The
+    /// teardown path compares this to the count the pre-restore validator ([`state_is_clean`]) saw,
+    /// to detect a state file that changed between the two reads (a transient read error /
+    /// truncation) and refuse rather than silently release a short set.
+    pub records_loaded: usize,
     /// Incident ids whose holds were recorded in a PREVIOUS boot and so did not survive the
     /// reboot: not taken back (the processes are gone), reported so the control plane can mark
     /// each incident's containment lost.
@@ -711,6 +734,28 @@ pub struct Reconcile {
 pub struct Readopted {
     pub incident: String,
     pub targets: Vec<Target>,
+}
+
+/// Outcome of [`Contain::release_all`]: a human-readable line per incident/record acted on, and
+/// `failed` — the incident ids that could NOT be released (a live process that could not be
+/// resumed, or a target whose state could not be verified; a target found positively gone is not
+/// a failure). While `failed` is non-empty the caller (uninstall) must keep the binary + state
+/// and retry, never delete them with something possibly still frozen.
+#[derive(Debug, Default)]
+pub struct ReleaseAll {
+    pub messages: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// The result of releasing one still-pending record in [`Contain::release_pending`].
+enum PendingRelease {
+    /// Resumed/thawed.
+    Done(String),
+    /// Positively gone (exited / cgroup removed): nothing to do, not a failure.
+    Gone,
+    /// A live target that could not be resumed, or a state that could not be verified: kept
+    /// pending so a rerun retries, and counted as a failure.
+    Failed(String),
 }
 
 /// Whether a record can be taken back now. `Pending` means its identity matches exactly but the
@@ -836,6 +881,8 @@ impl<P: Pidfds> Contain<P> {
             pending: Vec::new(),
         };
         let loaded = state::load(&state_path, &boot_id);
+        let records_loaded = loaded.records.len();
+        let corrupt = loaded.corrupt;
         let mut report = if loaded.from_prior_boot {
             // A previous boot's holds: the processes are gone and the cgroups were recreated, so
             // nothing is taken back — but each incident is reported as lost so the control plane
@@ -856,7 +903,17 @@ impl<P: Pidfds> Contain<P> {
         };
         report.moved_aside = loaded.moved_aside;
         report.dropped_lines = loaded.dropped_lines;
-        c.persist();
+        report.records_loaded = records_loaded;
+        // Rewrite the state file to the taken-back set ONLY on a PRISTINE load (no corruption AND
+        // no dropped lines). Rewriting on any imperfection would clobber the on-disk file with a
+        // reduced/empty set — a corrupt original `move_aside` could not rename, or a torn file with
+        // a dropped record — turning it into a clean-looking file a teardown rerun would accept (the
+        // R10 rerun hole). Left untouched, the imperfect file makes teardown refuse every run
+        // (`state_is_clean` -> None on a bad header or any unparseable line). A non-pristine file is
+        // compacted later anyway, by the next real containment `persist` (a freeze/thaw/verdict).
+        if !corrupt && report.dropped_lines == 0 {
+            c.persist();
+        }
         (c, report)
     }
 
@@ -1440,6 +1497,150 @@ impl<P: Pidfds> Contain<P> {
         // on-disk set now reflects the held map.
         self.persist();
         r
+    }
+
+    /// Resume/thaw EVERYTHING this executor is responsible for — the operator's deliberate
+    /// "release everything" before an uninstall, so no process is left frozen with nothing on the
+    /// box left to thaw it. This is NEVER on the restart path — only an explicit
+    /// `nyrend --release-all` / uninstall.sh reaches it.
+    ///
+    /// Held incidents go through the ordinary Thaw verdict ([`do_act`]), which the positive-
+    /// evidence rule already makes safe: a target found positively gone is dropped (no signal); a
+    /// present one is resumed; one whose state is uncertain (a transient error) is KEPT and
+    /// reported, never force-signalled. After thawing every incident, whatever is still held is
+    /// exactly the set that failed for real.
+    ///
+    /// Pending records never reached the held state (a SIGSTOP still in flight, or a transient
+    /// read that left a hold unverified at restore). After an uninstall nothing will ever adopt
+    /// them, so a stop that lands later would strand the target FOREVER — so each is released too,
+    /// IDENTITY-EXACT this boot (see [`release_pending`]): a positively-gone target needs nothing;
+    /// one that cannot be resumed or verified is KEPT pending so a rerun retries it.
+    ///
+    /// The on-disk set is rewritten once at the end (it carries both the residual held map and any
+    /// still-pending records), and [`ReleaseAll::failed`] names every incident not released — the
+    /// caller must not delete the binary/state while it is non-empty.
+    pub fn release_all(&mut self) -> ReleaseAll {
+        let mut messages = Vec::new();
+        let ids: Vec<String> = self.held.keys().cloned().collect();
+        for id in &ids {
+            match self.do_act(id, Verdict::Thaw, None) {
+                Ok(msg) => messages.push(msg),
+                Err(e) => messages.push(format!("incident {}: {}", quote(id, NAME_CHARS), e)),
+            }
+        }
+        // do_act removed every incident it resolved (thawed or found positively gone) and KEPT
+        // every real failure (a live process it could not resume / an unverifiable state).
+        for (rec, clock) in std::mem::take(&mut self.pending) {
+            match self.release_pending(&rec) {
+                PendingRelease::Done(msg) => messages.push(msg),
+                PendingRelease::Gone => {}
+                PendingRelease::Failed(msg) => {
+                    messages.push(msg);
+                    self.pending.push((rec, clock)); // keep it so a rerun retries
+                }
+            }
+        }
+        self.persist();
+        let mut failed: Vec<String> = self.held.keys().cloned().collect();
+        failed.extend(self.pending.iter().map(|(r, _)| r.incident().to_owned()));
+        failed.sort_unstable();
+        failed.dedup();
+        ReleaseAll { messages, failed }
+    }
+
+    /// Release one still-pending record, IDENTITY-EXACT for this boot — never a bare-pid signal.
+    /// A pid is resumed only when a freshly-opened pidfd probes live AND /proc still shows the
+    /// recorded start time (so a recycled pid is never signalled); a unit is thawed only when its
+    /// cgroup still holds the recorded inode. A positively-gone target is `Gone` (nothing to do);
+    /// a live one that cannot be resumed, or a state that cannot be verified, is `Failed` (kept
+    /// pending for retry).
+    fn release_pending(&self, rec: &Record) -> PendingRelease {
+        match rec {
+            Record::Pid {
+                incident,
+                pid,
+                start,
+            } => {
+                let qi = quote(incident, NAME_CHARS);
+                // A start-less pid record cannot prove identity; it is dropped at restore and
+                // never reaches here. Defensively, signal nothing.
+                let Some(want) = start else {
+                    return PendingRelease::Gone;
+                };
+                let fd = match self.pidfds.open(*pid) {
+                    Ok(fd) => fd,
+                    Err(e) if e.raw_os_error() == Some(ESRCH) => return PendingRelease::Gone,
+                    Err(e) => {
+                        return PendingRelease::Failed(format!(
+                            "incident {qi}: pending pid {pid}: cannot open pidfd: {e}"
+                        ));
+                    }
+                };
+                // Pin the pid, then verify identity THROUGH the pin: a start time read now cannot
+                // be of a recycled process (the fd keeps this one from being reaped and reused).
+                match probe_live(&self.pidfds, &fd) {
+                    Live::Gone => return PendingRelease::Gone,
+                    Live::Uncertain => {
+                        return PendingRelease::Failed(format!(
+                            "incident {qi}: pending pid {pid}: cannot probe; left for retry"
+                        ));
+                    }
+                    Live::Present => {}
+                }
+                match proc_start(&self.cfg.proc_root, *pid) {
+                    Some(got) if got == *want => {}
+                    // A different start time is a recycled pid — not ours; never signal it.
+                    Some(_) => return PendingRelease::Gone,
+                    // The /proc start-time read failed. If the pid has since exited (the pidfd now
+                    // probes Gone) that is benign — nothing to resume; only an unverifiable LIVE
+                    // pid is a failure worth keeping for retry.
+                    None if probe_live(&self.pidfds, &fd) == Live::Gone => {
+                        return PendingRelease::Gone;
+                    }
+                    None => {
+                        return PendingRelease::Failed(format!(
+                            "incident {qi}: pending pid {pid}: cannot read start time; left for retry"
+                        ));
+                    }
+                }
+                match self.pidfds.send(&fd, Signal::Cont) {
+                    Ok(()) => {
+                        PendingRelease::Done(format!("resumed pending pid {pid}: incident {qi}"))
+                    }
+                    Err(_) if probe_live(&self.pidfds, &fd) == Live::Gone => PendingRelease::Gone,
+                    Err(e) => PendingRelease::Failed(format!(
+                        "incident {qi}: pending pid {pid}: SIGCONT failed: {e}"
+                    )),
+                }
+            }
+            Record::Unit {
+                incident,
+                unit,
+                cgroup_ino,
+            } => {
+                let qi = quote(incident, NAME_CHARS);
+                let qu = quote(unit, NAME_CHARS);
+                match unit_live(&self.cfg.cgroup_root, unit, Some(*cgroup_ino)) {
+                    // Removed or re-created cgroup: the freeze we recorded is already gone.
+                    Live::Gone => PendingRelease::Gone,
+                    Live::Present => {
+                        let knob = knob(&self.cfg.cgroup_root, unit, "cgroup.freeze");
+                        match write_knob(&knob, b"0") {
+                            Ok(()) => PendingRelease::Done(format!(
+                                "thawed pending unit {qu}: incident {qi}"
+                            )),
+                            Err(e) => PendingRelease::Failed(format!(
+                                "incident {qi}: pending unit {qu}: thaw failed: {e}"
+                            )),
+                        }
+                    }
+                    // Can't confirm it is still the cgroup we froze: don't force a thaw; retry.
+                    Live::Uncertain => PendingRelease::Failed(format!(
+                        "incident {qi}: pending unit {qu}: cannot verify cgroup; left for retry"
+                    )),
+                }
+            }
+        }
     }
 
     fn do_freeze(&mut self, incident: &str, t: &Target) -> Result<String, String> {

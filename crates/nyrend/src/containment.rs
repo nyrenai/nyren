@@ -79,6 +79,31 @@ impl CrateContain {
         )
     }
 
+    /// Resumes/thaws every held and pending target and rewrites the state file (see
+    /// [`contain::Contain::release_all`]). For an operator teardown (`nyrend --release-all` /
+    /// uninstall.sh) only; a restart never calls it. Fires the thaw hook ONLY for a unit that was
+    /// actually released — an incident that FAILED to release is kept in the unit map so the
+    /// tamper owner keeps watching it and a rerun can retry. Returns the full result, including
+    /// the incidents that could not be released.
+    pub fn release_all(&mut self) -> contain::ReleaseAll {
+        let res = self.inner.release_all();
+        let failed: std::collections::HashSet<String> = res.failed.iter().cloned().collect();
+        for (incident, unit) in std::mem::take(&mut self.units) {
+            if failed.contains(incident.as_str()) {
+                self.units.insert(incident, unit);
+            } else {
+                self.notify("thaw", &unit, &incident);
+            }
+        }
+        res
+    }
+
+    /// Whether a persist has failed since start (so teardown can refuse to delete a stale file when
+    /// the on-disk set may not match what was released). Forwards [`contain::Contain::persist_failed`].
+    pub fn persist_failed(&self) -> bool {
+        self.inner.persist_failed()
+    }
+
     /// A test executor rooted at `cgroup_root` (keeping the default `/proc`), so a unit freeze in
     /// a scratch cgroup tree is recognised by [`unit_mode`]. Tests only.
     #[cfg(test)]
@@ -258,9 +283,71 @@ impl Containment for CrateContain {
     }
 }
 
+/// Teardown consistency: restore RE-READS the state file after the pre-restore validator already
+/// read it, so a transient error / truncation between the two reads could make restore see less
+/// than was validated and silently release a short set. Compare what restore read to what the
+/// validator counted; any divergence is an `Err` so `--release-all` fails (non-zero) and uninstall
+/// keeps everything, instead of deleting recovery data. (The single-read refactor is v0.1.5.)
+pub(crate) fn restore_matches_validation(
+    validated_records: usize,
+    report: &contain::Reconcile,
+) -> Result<(), String> {
+    if let Some(aside) = &report.moved_aside {
+        return Err(format!(
+            "restore moved the state file aside to {} — it read corruption the pre-check did not",
+            aside.display()
+        ));
+    }
+    if report.dropped_lines > 0 {
+        return Err(format!(
+            "restore dropped {} line(s) the pre-check did not",
+            report.dropped_lines
+        ));
+    }
+    if report.records_loaded != validated_records {
+        return Err(format!(
+            "restore read {} record(s), the pre-check validated {}",
+            report.records_loaded, validated_records
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_matches_validation_catches_a_divergent_second_read() {
+        // Clean match: validator saw 2, restore read 2, nothing moved/dropped -> Ok.
+        let ok = contain::Reconcile {
+            records_loaded: 2,
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &ok).is_ok());
+        // Fewer records on restore's read than validated -> Err (the second read was short).
+        let fewer = contain::Reconcile {
+            records_loaded: 1,
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &fewer).is_err());
+        // Restore moved the file aside (its read hit corruption the pre-check did not) -> Err.
+        let aside = contain::Reconcile {
+            records_loaded: 0,
+            moved_aside: Some(std::path::PathBuf::from(
+                "/var/lib/nyren/held.state.corrupt",
+            )),
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &aside).is_err());
+        // Restore dropped a line the pre-check did not -> Err.
+        let dropped = contain::Reconcile {
+            records_loaded: 2,
+            dropped_lines: 1,
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &dropped).is_err());
+    }
 
     /// Unit (whole-cgroup) mode only when the unit has a cgroup directly under system.slice;
     /// a user manager, a login session scope, or any name without one falls back to pid-only.

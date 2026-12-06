@@ -172,6 +172,12 @@ pub(crate) struct Loaded {
     pub dropped_lines: usize,
     /// Set when the whole file was unusable (bad header / unreadable) and moved here.
     pub moved_aside: Option<PathBuf>,
+    /// The whole file was corrupt (bad header / oversize / unreadable) and the aside path was
+    /// taken — whether or not the rename succeeded (`moved_aside` only says it did). Restore must
+    /// NOT rewrite the state file in this case: rewriting an empty set would clobber a corrupt
+    /// original that `move_aside` could not rename, turning it into a clean-looking empty file a
+    /// teardown rerun would accept — the R10 rerun hole. Left in place, teardown refuses on it.
+    pub corrupt: bool,
     /// The file is from a PREVIOUS boot (right format, different boot id): its `records` name
     /// holds that did not survive the reboot. They are NOT taken back (the processes are gone),
     /// but are reported as lost so the control plane sees the incidents' targets are running.
@@ -185,7 +191,8 @@ pub(crate) struct Loaded {
 /// `MAX_RECORDS`.
 pub(crate) fn load(path: &Path, boot_id: &str) -> Loaded {
     let aside = || Loaded {
-        moved_aside: Some(move_aside(path)),
+        moved_aside: move_aside(path),
+        corrupt: true,
         ..Default::default()
     };
     // Read raw bytes (not UTF-8) so one stray byte can't make the whole file "unreadable" and
@@ -236,8 +243,104 @@ pub(crate) fn load(path: &Path, boot_id: &str) -> Loaded {
         records,
         dropped_lines,
         moved_aside: None,
+        corrupt: false,
         from_prior_boot,
     }
+}
+
+/// A read-only, bounded health check of the state file, with NONE of [`load`]'s side effects (no
+/// move-aside, no rewrite). For teardown (`nyrend --release-all`), which must refuse to delete
+/// anything it cannot fully account for and must do so BEFORE any mutation, so a corrupt file is
+/// left untouched and every rerun aborts identically. `Ok(Some(n))`: absent (n=0), or present with
+/// a valid header and every line within the cap and parseable — n is the record count `load` would
+/// take back (with no dropped lines), returned so teardown can detect a divergent SECOND read by
+/// restore. `Ok(None)`: present but corrupt (bad/unknown header, over the byte cap, a line past
+/// `MAX_RECORDS`, or any unparseable line). `Err`: the file could not be read — the caller treats
+/// that as refuse-and-leave-in-place too. Mirrors `load`'s parse exactly.
+pub(crate) fn state_is_clean(path: &Path) -> io::Result<Option<usize>> {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(0)),
+        Err(e) => return Err(e),
+        Ok(m) if m.len() > MAX_BYTES => return Ok(None),
+        Ok(_) => {}
+    }
+    let raw = fs::read(path)?;
+    let mut lines = raw.split(|&b| b == b'\n');
+    let header = lines.next().unwrap_or(b"");
+    // Accept only our exact format (with or without a boot id); a prior-boot file is still valid.
+    let our_format =
+        header == HEADER.as_bytes() || header.starts_with(format!("{HEADER} ").as_bytes());
+    if !our_format {
+        return Ok(None);
+    }
+    let mut n = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        n += 1;
+        if n > MAX_RECORDS {
+            return Ok(None); // load would drop lines past the cap
+        }
+        if std::str::from_utf8(line)
+            .ok()
+            .and_then(Record::parse)
+            .is_none()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(n))
+}
+
+/// Whether a set-aside state file ([`move_aside`]'s output) exists in the state directory: a prior
+/// load — at teardown OR at any ordinary daemon start — found a corrupt/unknown-version file and
+/// renamed it aside, which means holds may exist that nyrend no longer tracks. Teardown refuses
+/// while one is present (so a rerun after a detected failure, or a weeks-old aside, cannot delete
+/// recovery data) unless the operator forces. Matches `move_aside`'s `with_extension("corrupt")`
+/// form (e.g. `held.state` -> `held.corrupt`), the full-name form (`held.state.corrupt`), and
+/// numbered variants of either. `Err` only on a non-NotFound read error of the directory.
+pub(crate) fn corrupt_aside(state_path: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(dir) = state_path.parent() else {
+        return Ok(None);
+    };
+    let aside_name = state_path
+        .with_extension("corrupt")
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    let full_name = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("{n}.corrupt"));
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Match exactly the aside name, or that name + "." + digits (a numbered variant) — NOT an
+    // arbitrary dotted suffix, so an unrelated `held.corrupt.notes` is not mistaken for an aside.
+    let matches = |base: &str, name: &str| {
+        name == base
+            || name
+                .strip_prefix(base)
+                .and_then(|r| r.strip_prefix('.'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    for ent in entries {
+        // A per-entry read error (not just a missing directory) is fail-CLOSED: refuse rather than
+        // skip an entry we could not read, which might be the aside file.
+        let ent = ent?;
+        let Some(name) = ent.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if aside_name.as_deref().is_some_and(|b| matches(b, &name))
+            || full_name.as_deref().is_some_and(|b| matches(b, &name))
+        {
+            return Ok(Some(ent.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// The header line for a given boot id: the version, then a space and the boot id when known.
@@ -250,14 +353,15 @@ fn header_line(boot_id: &str) -> String {
     }
 }
 
-/// Renames the file aside to `.corrupt` (or removes it if that fails, so the next start never
-/// loops on it). Returns where it went (or would have).
-fn move_aside(path: &Path) -> PathBuf {
+/// Renames the file aside to `.corrupt`. `Some(aside)` when it was renamed; `None` when the rename
+/// failed — in which case the ORIGINAL is LEFT IN PLACE (never silently removed): a later load
+/// re-reads it (adopting nothing from a corrupt file) and teardown refuses on it (`state_is_clean`
+/// returns `None`), so a corrupt state is never turned into a clean-looking empty one that a rerun
+/// would accept. (Previously it unlinked the original on a rename failure, which erased the only
+/// signal that holds might be untracked — the R10 rerun hole.)
+fn move_aside(path: &Path) -> Option<PathBuf> {
     let aside = path.with_extension("corrupt");
-    if fs::rename(path, &aside).is_err() {
-        let _ = fs::remove_file(path);
-    }
-    aside
+    fs::rename(path, &aside).ok().map(|()| aside)
 }
 
 /// Writes `records` to `path` atomically and durably: a 0600 temp file, fsync'd, renamed over
@@ -369,6 +473,68 @@ mod tests {
         .unwrap();
         let l = load(&good, "");
         assert!(l.moved_aside.is_none() && l.records.len() == 2 && l.dropped_lines == 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn state_is_clean_validates_without_mutating() {
+        let dir = std::env::temp_dir().join(format!("nyren-state-clean-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Absent: clean, 0 records (nothing to distrust).
+        assert_eq!(state_is_clean(&dir.join("absent.state")).unwrap(), Some(0));
+        // Valid header + parseable lines: clean, returns the record count, and NOT mutated.
+        let good = dir.join("good.state");
+        fs::write(&good, "nyren-held 1\npid 6931 1 1\npid 6932 2 2\n").unwrap();
+        assert_eq!(state_is_clean(&good).unwrap(), Some(2));
+        assert_eq!(fs::read_to_string(&good).unwrap().lines().count(), 3);
+        assert!(
+            !good.with_extension("corrupt").exists(),
+            "must not move aside"
+        );
+        // Bad header: corrupt (None), and left in place (no move-aside).
+        let badh = dir.join("badh.state");
+        fs::write(&badh, "wrong header\npid 6931 1 1\n").unwrap();
+        assert_eq!(state_is_clean(&badh).unwrap(), None);
+        assert!(badh.exists() && !badh.with_extension("corrupt").exists());
+        // Valid header but an unparseable line: corrupt (load would drop it) — None.
+        let badl = dir.join("badl.state");
+        fs::write(&badl, "nyren-held 1\npid 6931 1 1\nnonsense\n").unwrap();
+        assert_eq!(state_is_clean(&badl).unwrap(), None);
+        assert!(badl.exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_aside_detects_a_set_aside_state_file() {
+        let dir = std::env::temp_dir().join(format!("nyren-aside-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("held.state");
+        fs::write(&state, "nyren-held 1\n").unwrap();
+        // No aside file yet.
+        assert_eq!(corrupt_aside(&state).unwrap(), None);
+        // move_aside's own form (held.state -> held.corrupt) is detected.
+        let aside = state.with_extension("corrupt");
+        fs::write(&aside, "garbage").unwrap();
+        assert_eq!(corrupt_aside(&state).unwrap(), Some(aside.clone()));
+        fs::remove_file(&aside).unwrap();
+        assert_eq!(corrupt_aside(&state).unwrap(), None);
+        // The full-name form (held.state.corrupt) and a numbered variant are detected too.
+        let full = dir.join("held.state.corrupt");
+        fs::write(&full, "garbage").unwrap();
+        assert_eq!(corrupt_aside(&state).unwrap(), Some(full.clone()));
+        fs::remove_file(&full).unwrap();
+        fs::write(dir.join("held.corrupt.1"), "garbage").unwrap();
+        assert!(corrupt_aside(&state).unwrap().is_some());
+        fs::remove_file(dir.join("held.corrupt.1")).unwrap();
+        // Unrelated files are NOT mistaken for an aside: an ordinary file, and a NON-numeric dotted
+        // suffix (`held.corrupt.notes`) and a longer stem (`held.corruptfoo`) must not match.
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        assert_eq!(corrupt_aside(&state).unwrap(), None);
+        fs::write(dir.join("held.corrupt.notes"), "x").unwrap();
+        assert_eq!(corrupt_aside(&state).unwrap(), None);
+        fs::remove_file(dir.join("held.corrupt.notes")).unwrap();
+        fs::write(dir.join("held.corruptfoo"), "x").unwrap();
+        assert_eq!(corrupt_aside(&state).unwrap(), None);
         fs::remove_dir_all(&dir).ok();
     }
 }

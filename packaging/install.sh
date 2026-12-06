@@ -3,8 +3,8 @@
 # usage: sudo ./install.sh [--check] [--skip-preflight] [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
 # Before writing anything it checks that this host can run nyrend (BTF, kernel 5.8 or later, not
 # in a container) and, with --self-protect, that grub can take the LSM list; on a failure it writes
-# nothing and says what is missing. --check runs only those checks; --skip-preflight skips them
-# (image builds, where the running kernel is not the target's).
+# nothing and says what is missing. --check runs only those checks. --skip-preflight is for image
+# builds only (packaging/image.sh), where the running kernel is not the target's.
 # --licence (or --license) writes the key to /etc/nyren/licence.env (0600); a re-run without it keeps that file.
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).

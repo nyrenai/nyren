@@ -28,7 +28,8 @@ use tracing::{debug, warn};
 
 pub use contain::{Call, Containment, RecordingContain, Target, Verdict};
 pub use ws::{
-    AGENT_VERSION_HEADER, DEAD_AFTER, MACHINE_ID_HEADER, PING_EVERY, Ws, tls_config, with_roots,
+    AGENT_VERSION_HEADER, DEAD_AFTER, MACHINE_ID_HEADER, PING_EVERY, Refused, Ws, tls_config,
+    with_roots,
 };
 
 use licence::{Gate, Transition};
@@ -64,6 +65,9 @@ pub struct Config {
     pub evidence: Option<Arc<dyn EvidenceSource>>,
     /// TLS for `wss://` and the gateway; `None`: [`tls_config`].
     pub tls: Option<Arc<rustls::ClientConfig>>,
+    /// One line on how the last connect went, rewritten when that changes: `<pid> accepted 0 -`,
+    /// `<pid> refused <http status> <reason>` or `<pid> failed 0 <error>`. `None`: not written.
+    pub status_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -82,6 +86,7 @@ impl Config {
             backoff_max: Duration::from_secs(10),
             evidence: None,
             tls: None,
+            status_path: None,
         }
     }
 
@@ -168,6 +173,7 @@ struct Shared {
     link: watch::Sender<(bool, u64)>,
     evidence: Option<Arc<dyn EvidenceSource>>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    status_path: Option<PathBuf>,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -243,6 +249,7 @@ impl Uplink {
             link: watch::Sender::new((false, 0)),
             evidence: cfg.evidence,
             tls: cfg.tls,
+            status_path: cfg.status_path,
         });
         let task = tokio::spawn(run(shared.clone(), transport));
         Uplink { shared, task }
@@ -564,19 +571,143 @@ impl FpPending {
 async fn run(shared: Arc<Shared>, transport: impl Transport) {
     let (min, max) = shared.backoff;
     let mut backoff = min;
+    let mut report = Report::new(shared.status_path.clone());
     loop {
         match transport.connect().await {
             Ok(conn) => {
                 backoff = min;
-                debug!("uplink connected");
+                report.connected();
                 let e = session(&shared, conn).await;
-                warn!("uplink disconnected: {e}");
+                report.disconnected(&e);
             }
-            Err(e) => debug!("uplink connect failed: {e}"),
+            Err(e) => report.failed(&e),
         }
         tokio::time::sleep(jitter(backoff)).await;
         backoff = (backoff * 2).min(max);
     }
+}
+
+/// Where nyrend writes how its last connect went (see [`Config::status_path`]); the installer
+/// reads it to tell an accepted machine from a refused one.
+pub const STATUS_PATH: &str = "/run/nyren/uplink-status";
+
+/// A repeated connect failure or disconnect is logged at most this often; a new kind at once.
+const REPEAT_EVERY: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Link {
+    Accepted,
+    Refused(u16),
+    Failed,
+}
+
+/// The journal lines and the status file for the connect loop.
+struct Report {
+    path: Option<PathBuf>,
+    last: Option<Link>,
+    failure: Quiet,
+    drop: Quiet,
+}
+
+/// Rate-limits one kind of line: the first at once, then at most every [`REPEAT_EVERY`].
+#[derive(Default)]
+struct Quiet {
+    said: Option<std::time::Instant>,
+    held: u32,
+}
+
+impl Quiet {
+    fn due(&mut self, fresh: bool) -> Option<u32> {
+        self.due_at(std::time::Instant::now(), fresh)
+    }
+
+    /// `Some(n)` when a line is due, with how many were held back since the last one.
+    fn due_at(&mut self, now: std::time::Instant, fresh: bool) -> Option<u32> {
+        if fresh || self.said.is_none_or(|t| now - t >= REPEAT_EVERY) {
+            self.said = Some(now);
+            Some(std::mem::take(&mut self.held))
+        } else {
+            self.held += 1;
+            None
+        }
+    }
+}
+
+fn since(held: u32) -> String {
+    match held {
+        0 => String::new(),
+        n => format!(" ({n} more since the last report)"),
+    }
+}
+
+impl Report {
+    fn new(path: Option<PathBuf>) -> Self {
+        Report {
+            path,
+            last: None,
+            failure: Quiet::default(),
+            drop: Quiet::default(),
+        }
+    }
+
+    fn connected(&mut self) {
+        if self.last.as_ref().is_some_and(|l| *l != Link::Accepted) {
+            warn!("control plane accepted the connection");
+        }
+        self.set(Link::Accepted, "-");
+        self.failure = Quiet::default();
+    }
+
+    fn disconnected(&mut self, e: &io::Error) {
+        if let Some(n) = self.drop.due(false) {
+            warn!("disconnected from the control plane: {e}{}", since(n));
+        }
+    }
+
+    fn failed(&mut self, e: &io::Error) {
+        let (link, why) = match e.get_ref().and_then(|e| e.downcast_ref::<Refused>()) {
+            Some(r) => (Link::Refused(r.status), r.to_string()),
+            None => (Link::Failed, e.to_string()),
+        };
+        let fresh = self.last.as_ref() != Some(&link);
+        if let Some(n) = self.failure.due(fresh) {
+            match link {
+                Link::Refused(_) => warn!("control plane refused the connection: {why}{}", since(n)),
+                _ => warn!("cannot reach the control plane: {why}{}", since(n)),
+            }
+        }
+        if fresh {
+            self.set(link, &why);
+        }
+    }
+
+    fn set(&mut self, link: Link, why: &str) {
+        if self.last.as_ref() == Some(&link) {
+            return;
+        }
+        if let Some(path) = &self.path {
+            let (state, status) = match link {
+                Link::Accepted => ("accepted", 0),
+                Link::Refused(s) => ("refused", s),
+                Link::Failed => ("failed", 0),
+            };
+            let why = why.replace(['\n', '\r'], " ");
+            let line = format!("{} {state} {status} {why}\n", std::process::id());
+            if let Err(e) = write_status(path, &line) {
+                debug!("uplink status {}: {e}", path.display());
+            }
+        }
+        self.last = Some(link);
+    }
+}
+
+fn write_status(path: &std::path::Path, line: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, line)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Uniform in `[d/2, d]`, so daemons cut off together do not come back together.
@@ -715,7 +846,7 @@ async fn read_lines(r: impl AsyncRead + Unpin, tx: mpsc::Sender<Vec<u8>>) -> io:
 fn on_line(shared: &Arc<Shared>, line: &[u8]) {
     match decode_line::<Down>(line) {
         Ok(Down::Licence(l)) => {
-            // nyrend installs no tracing subscriber: this line goes to the journal as is.
+            // Printed, not traced: nyrend's subscriber keeps only warnings and errors.
             eprintln!(
                 "nyrend: licence valid={} grace={} detail={}",
                 l.valid, l.grace, l.detail
@@ -844,5 +975,21 @@ fn refused(incident_id: &str, code: ErrorCode, detail: String) -> Evidence {
         truncated: false,
         redactions: 0,
         budget: Budget::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_line_is_held_back_until_the_interval_or_a_new_kind() {
+        let t = std::time::Instant::now();
+        let mut q = Quiet::default();
+        assert_eq!(q.due_at(t, false), Some(0));
+        assert_eq!(q.due_at(t + Duration::from_secs(10), false), None);
+        assert_eq!(q.due_at(t + Duration::from_secs(20), false), None);
+        assert_eq!(q.due_at(t + REPEAT_EVERY, false), Some(2));
+        assert_eq!(q.due_at(t + REPEAT_EVERY, true), Some(0));
     }
 }

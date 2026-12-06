@@ -372,6 +372,12 @@ async fn the_status_file_follows_refused_then_accepted() {
     next_up(&mut sock).await;
     let s = timeout(WAIT, read("accepted")).await.unwrap();
     assert_eq!(s, format!("{pid} accepted 0 -\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0, "not writable by group or others: {mode:o}");
+    }
     let _ = std::fs::remove_file(&path);
 }
 

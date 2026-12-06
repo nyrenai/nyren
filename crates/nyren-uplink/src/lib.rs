@@ -705,12 +705,25 @@ impl Report {
     }
 }
 
+/// Atomically: a reader sees the old line or the new one. The directory is 0755, the file 0644.
 fn write_status(path: &std::path::Path, line: &str) -> io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        b.mode(0o755);
+        b.create(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, line)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    o.mode(0o644);
+    o.open(&tmp)?.write_all(line.as_bytes())?;
     std::fs::rename(&tmp, path)
 }
 

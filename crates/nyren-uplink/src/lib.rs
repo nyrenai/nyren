@@ -672,7 +672,9 @@ impl Report {
         let fresh = self.last.as_ref() != Some(&link);
         if let Some(n) = self.failure.due(fresh) {
             match link {
-                Link::Refused(_) => warn!("control plane refused the connection: {why}{}", since(n)),
+                Link::Refused(_) => {
+                    warn!("control plane refused the connection: {why}{}", since(n))
+                }
                 _ => warn!("cannot reach the control plane: {why}{}", since(n)),
             }
         }

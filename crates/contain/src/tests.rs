@@ -1849,6 +1849,25 @@ fn stop_unit_on_a_held_unit_kills_thaws_then_runs_systemctl() {
 }
 
 #[test]
+fn stop_unit_refuses_a_restarted_unit_incarnation() {
+    // A duplicate or late StopUnit resolves against the HELD record's identity (its cgroup inode), so once
+    // the unit has restarted (same name, fresh cgroup) the record is stale: the verdict is refused and the
+    // NEW incarnation is never killed. This is what makes a re-sent stop_unit (e.g. readopted + triage-resume
+    // both replaying it) safe — it cannot stop a restarted unit.
+    let mut fx = Fx::new();
+    fx.unit(EVIL, "0");
+    assert!(fx.freeze("i1", unit_t(EVIL)).is_ok());
+    assert_eq!(fx.knob(EVIL), "1");
+    // The unit restarts (systemctl stop+start): a fresh cgroup with a new inode, unfrozen.
+    fx.restart_unit(EVIL);
+    let r = fx.refused(|fx| fx.act(Verdict::StopUnit, "i1", None));
+    assert!(r.contains("target is gone"), "{r}");
+    // systemctl never ran and the new incarnation was left untouched; the stale record is dropped.
+    assert_eq!((fx.argv(), fx.knob(EVIL).as_str()), (None, "0"));
+    fx.refused(|fx| fx.act(Verdict::StopUnit, "i1", None));
+}
+
+#[test]
 fn stop_unit_without_cgroup_kill_is_refused_and_stays_frozen() {
     let mut fx = Fx::new();
     fx.unit(EVIL, "0");

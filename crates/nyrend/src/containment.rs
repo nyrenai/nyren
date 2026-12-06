@@ -27,24 +27,69 @@ impl Default for CrateContain {
     }
 }
 
+/// Starts the one-at-a-time hook runner thread for `hook` (a thaw never overtakes its freeze).
+fn hook_tx(hook: Option<PathBuf>) -> Option<Sender<[String; 3]>> {
+    hook.map(|path| {
+        let (tx, rx) = channel::<[String; 3]>();
+        std::thread::spawn(move || {
+            for args in rx {
+                run_hook(&path, &args);
+            }
+        });
+        tx
+    })
+}
+
 impl CrateContain {
     /// `hook`: the profile's `incident_hook`, run after each freeze and verdict on a unit.
     pub fn new(hook: Option<PathBuf>) -> Self {
-        let hook = hook.map(|path| {
-            let (tx, rx) = channel::<[String; 3]>();
-            // One at a time, in order: a thaw never overtakes its freeze.
-            std::thread::spawn(move || {
-                for args in rx {
-                    run_hook(&path, &args);
-                }
-            });
-            tx
-        });
         let cfg = contain::Config::default();
         let cgroup_root = cfg.cgroup_root.clone();
         CrateContain {
             inner: contain::Contain::new(cfg),
-            hook,
+            hook: hook_tx(hook),
+            units: HashMap::new(),
+            cgroup_root,
+        }
+    }
+
+    /// Builds the executor and takes back the holds a previous run persisted at `state_path`
+    /// (adopt-only, signal-free — see [`contain::Contain::restore`]). Returns the reconcile
+    /// report so the daemon can rebuild its incident bookkeeping and re-announce each re-adopted
+    /// hold. Re-adopted unit incidents repopulate the hook's unit map so a later verdict's hook
+    /// still fires.
+    pub fn restore(hook: Option<PathBuf>, state_path: PathBuf) -> (Self, contain::Reconcile) {
+        let cfg = contain::Config::default();
+        let cgroup_root = cfg.cgroup_root.clone();
+        let (inner, report) = contain::Contain::restore(cfg, state_path);
+        let mut units = HashMap::new();
+        for r in &report.readopted {
+            if let Some(unit) = r.targets.first().and_then(|t| t.unit.clone()) {
+                units.insert(r.incident.clone(), unit);
+            }
+        }
+        (
+            CrateContain {
+                inner,
+                hook: hook_tx(hook),
+                units,
+                cgroup_root,
+            },
+            report,
+        )
+    }
+
+    /// A test executor rooted at `cgroup_root` (keeping the default `/proc`), so a unit freeze in
+    /// a scratch cgroup tree is recognised by [`unit_mode`]. Tests only.
+    #[cfg(test)]
+    pub(crate) fn for_test(cgroup_root: PathBuf) -> Self {
+        let cfg = contain::Config {
+            cgroup_root: cgroup_root.clone(),
+            ..contain::Config::default()
+        };
+        CrateContain {
+            inner: contain::Contain::new(cfg),
+            hook: None,
             units: HashMap::new(),
             cgroup_root,
         }
@@ -56,10 +101,43 @@ impl CrateContain {
         }
     }
 
-    /// Whether an executor incident holds `pid` on its own pid — the resume gate the pipeline
-    /// consults (under the executor lock) before resuming a pre-verdict hold.
+    /// Whether an executor incident holds `pid` on its own pid (or a pending restart-record is
+    /// waiting to re-adopt it) — the resume gate the pipeline consults (under the executor lock)
+    /// before resuming a pre-verdict hold.
     pub fn holds_pid(&self, pid: i32) -> bool {
         self.inner.holds_pid(pid)
+    }
+
+    /// Whether the executor still holds `incident_id` (see [`contain::Contain::holds_incident`]).
+    pub fn holds_incident(&self, incident_id: &str) -> bool {
+        self.inner.holds_incident(incident_id)
+    }
+
+    /// Tamper re-assert, gated on the executor still holding the incident (see
+    /// [`contain::Contain::reassert_freeze`] etc.). Called under the executor lock.
+    pub fn reassert_freeze(&self, incident: &str, dir: &Path) -> std::io::Result<bool> {
+        self.inner.reassert_freeze(incident, dir)
+    }
+
+    pub fn reassert_move(&self, incident: &str, dir: &Path, pid: i32) -> std::io::Result<bool> {
+        self.inner.reassert_move(incident, dir, pid)
+    }
+
+    pub fn reassert_stop(&self, incident: &str, pid: i32) -> std::io::Result<bool> {
+        self.inner.reassert_stop(incident, pid)
+    }
+
+    /// Re-checks held records that were pending at startup (target not yet stopped/frozen),
+    /// adopting any now held and dropping any past the window. Called each daemon tick. Updates
+    /// the hook's unit map for a newly re-adopted unit. Returns the delta to act on and report.
+    pub fn retry_pending(&mut self) -> contain::Reconcile {
+        let report = self.inner.retry_pending(std::time::Instant::now());
+        for r in &report.readopted {
+            if let Some(unit) = r.targets.first().and_then(|t| t.unit.clone()) {
+                self.units.insert(r.incident.clone(), unit);
+            }
+        }
+        report
     }
 
     /// Absorbs a related process into an open PID-ONLY incident, holding it on its own pid

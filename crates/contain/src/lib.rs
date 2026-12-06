@@ -17,8 +17,11 @@
 //! `freeze` and `act` block (stop_unit waits up to 10 s on systemctl), so async callers should
 //! run them in `spawn_blocking`. They take `&mut self`: one caller at a time.
 
+mod state;
 #[cfg(test)]
 mod tests;
+
+use state::Record;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -629,31 +632,597 @@ pub struct Contain<P: Pidfds = SysPidfds> {
     cfg: Config,
     pidfds: P,
     held: HashMap<String, Held<P::Handle>>,
+    /// Where the set of holds is persisted so a restarted daemon can take them back. `None`
+    /// disables persistence (tests, and the SLM-only `new`/`with_pidfds` paths). When set, the
+    /// file is rewritten on every change — written (and fsync'd) BEFORE a hold takes effect.
+    state: Option<PathBuf>,
+    /// True once a persist failed (disk full, read-only state dir): containment still happened,
+    /// but the daemon reports once that holds may not survive a restart.
+    persist_failed: bool,
+    /// The boot id, bound into the state file so holds recorded in a previous boot (whose
+    /// processes are gone and whose cgroups were recreated) are never taken back.
+    boot_id: String,
+    /// Records whose identity matched at startup but whose target was not yet stopped/frozen, each
+    /// with its pending clock. [`Contain::retry_pending`] re-checks them every tick, adopts the
+    /// moment they are held, and drops one only once it has accrued [`PENDING_WINDOW`] of time in
+    /// which its stop was NOT in flight (see [`PendClock`]). Pids only — units never pend.
+    pending: Vec<(Record, PendClock)>,
+}
+
+/// The pending clock for one record: `accrued` is total time the target has been observed NOT on
+/// its way to stopped (pid in R/S), and `last` is the last observation. Time while the stop is in
+/// flight (pid in D) does not accrue, so a pid that flaps R↔D still expires on its cumulative R/S
+/// time rather than being reset each time it dips into D.
+#[derive(Clone, Copy)]
+struct PendClock {
+    accrued: Duration,
+    last: Instant,
+}
+
+/// The current boot's id (`/proc/sys/kernel/random/boot_id`), or empty when unavailable (e.g.
+/// a test's fake /proc) — then the file simply carries no boot binding.
+fn read_boot_id(proc_root: &Path) -> String {
+    fs::read_to_string(proc_root.join("sys/kernel/random/boot_id"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
 }
 
 impl Contain {
     pub fn new(cfg: Config) -> Self {
         Self::with_pidfds(cfg, SysPidfds)
     }
+
+    /// Takes back the holds a previous run recorded in `state_path` (adopt-only, signal-free:
+    /// see [`Contain::restore_with`]). For the real executor.
+    pub fn restore(cfg: Config, state_path: PathBuf) -> (Self, Reconcile) {
+        Self::restore_with(cfg, SysPidfds, state_path)
+    }
+}
+
+/// What startup took back from the state file, for the daemon to act on and report. `readopted`
+/// incidents are re-announced to the control plane; `dropped` records (target gone, reused,
+/// recreated, or present but not held) and a `moved_aside` corrupt file are reported, never
+/// signalled.
+#[derive(Debug, Default)]
+pub struct Reconcile {
+    pub readopted: Vec<Readopted>,
+    pub dropped: Vec<String>,
+    pub moved_aside: Option<PathBuf>,
+    pub dropped_lines: usize,
+    /// Incident ids whose holds were recorded in a PREVIOUS boot and so did not survive the
+    /// reboot: not taken back (the processes are gone), reported so the control plane can mark
+    /// each incident's containment lost.
+    pub lost_at_reboot: Vec<String>,
+    /// Incident ids (this boot) whose hold could NOT be re-established — every record for them was
+    /// dropped (target gone/reused, or never reached the held state within the pending window) and
+    /// none is held or still pending. Reported as `hold_lost` so a drop is never silent: the
+    /// control plane learns the incident's containment is gone rather than it vanishing quietly.
+    pub lost: Vec<String>,
+    /// Incident ids whose PRIMARY survived (the incident is still held) but a SIBLING record was
+    /// dropped — the sibling could not be re-adopted (gone/reused/never reached the held state).
+    /// Reported as `hold_lost` against the still-open incident, so a lost sibling (e.g. one an
+    /// admin resumed while the daemon was down) is never silently uncovered by tamper re-assert.
+    pub sibling_lost: Vec<String>,
+}
+
+/// One re-adopted incident and the held target(s) taken back for it (the primary first, then
+/// any absorbed siblings), so the daemon can rebuild its bookkeeping and re-announce it.
+#[derive(Debug, Clone)]
+pub struct Readopted {
+    pub incident: String,
+    pub targets: Vec<Target>,
+}
+
+/// Whether a record can be taken back now. `Pending` means its identity matches exactly but the
+/// target is not yet in the held state, so it is re-checked each tick — never signalled either
+/// way. `in_flight` is true when the stop/freeze is observably still on its way (pid in
+/// uninterruptible sleep `D`; unit `cgroup.freeze` == 1 but `cgroup.events` still `frozen 0`): the
+/// pending clock does NOT run then, so a slow-to-land stop is never given up on. When it is false
+/// (pid running `R`/`S`; a stop that simply is not coming), the clock runs and the bounded window
+/// applies.
+enum Adopt<T> {
+    Took(T),
+    Pending { in_flight: bool },
+    Drop,
+}
+
+/// How long a `Pending` record whose stop is NOT in flight is re-checked before it is given up
+/// (dropped + reported). Short enough not to carry a hand-edited record for a running process
+/// indefinitely; an in-flight stop (D-state / still-freezing) is not subject to it.
+const PENDING_WINDOW: Duration = Duration::from_secs(30);
+
+/// The result of trying to adopt one record: taken back under its incident, kept pending (its
+/// `Record` carried so it can be retried; `in_flight` drives the clock), or dropped with a reason.
+enum Outcome {
+    Readopted(String),
+    Pending { rec: Record, in_flight: bool },
+    Dropped(String),
 }
 
 impl<P: Pidfds> Contain<P> {
     pub fn with_pidfds(cfg: Config, pidfds: P) -> Self {
+        let boot_id = read_boot_id(&cfg.proc_root);
         Self {
             cfg,
             pidfds,
             held: HashMap::new(),
+            state: None,
+            persist_failed: false,
+            boot_id,
+            pending: Vec::new(),
         }
     }
 
-    /// Whether an executor incident holds `pid` on its own pid (a pid-mode SIGSTOP), as the same
-    /// live process. Unit holds (a frozen cgroup) are excluded: there the freeze is the
-    /// containment and a member's pre-verdict stop must still be lifted. The single resume gate.
+    /// The holds, as records to persist: one line per unit, one per pid (primary and each
+    /// absorbed sibling). Only values we control and have validated reach disk (no comm).
+    fn records(&self) -> Vec<Record> {
+        let mut out = Vec::new();
+        for (incident, h) in &self.held {
+            match (&h.target.unit, h.cgroup_ino) {
+                (Some(unit), Some(cgroup_ino)) => out.push(Record::Unit {
+                    incident: incident.clone(),
+                    unit: unit.clone(),
+                    cgroup_ino,
+                }),
+                _ => {
+                    let mut push = |t: &Target| {
+                        if let Some(pid) = t.pid {
+                            out.push(Record::Pid {
+                                incident: incident.clone(),
+                                pid,
+                                start: t.start,
+                            });
+                        }
+                    };
+                    push(&h.target);
+                    for (t, _) in &h.extra {
+                        push(t);
+                    }
+                }
+            }
+        }
+        // Pending records are still intended holds: keep them on disk so a SECOND restart while
+        // one is still pending does not lose it (the next start re-pends it).
+        out.extend(self.pending.iter().map(|(r, _)| r.clone()));
+        out
+    }
+
+    /// Rewrites the state file to the current holds (plus `extra`, used to record a hold BEFORE
+    /// it takes effect). A write failure never fails containment: it only sets `persist_failed`
+    /// and is reported once — the hold still happens, it just may not survive a restart.
+    fn persist_with(&mut self, extra: &[Record]) {
+        let Some(path) = self.state.clone() else {
+            return;
+        };
+        let mut recs = self.records();
+        recs.extend_from_slice(extra);
+        if let Err(e) = state::save(&path, &recs, &self.boot_id)
+            && !self.persist_failed
+        {
+            self.persist_failed = true;
+            eprintln!(
+                "nyrend: WARNING could not persist held state to {}: {e}; holds may not survive a restart",
+                path.display()
+            );
+        }
+    }
+
+    fn persist(&mut self) {
+        self.persist_with(&[]);
+    }
+
+    /// Whether a persist has failed since start (the daemon reports this once).
+    pub fn persist_failed(&self) -> bool {
+        self.persist_failed
+    }
+
+    /// Builds an executor that persists to `state_path` and takes back the holds recorded there
+    /// from a previous run. ADOPT-ONLY and SIGNAL-FREE: it opens a pidfd / stats a cgroup and
+    /// reclaims a record ONLY when identity is exact AND the target is held right now (a pid at
+    /// the same start time and stopped; a unit at the same cgroup inode and frozen). It NEVER
+    /// sends a signal and NEVER writes cgroup.freeze here, so a stale or hand-edited record can
+    /// at most make the daemon take responsibility for something already stopped — never stop
+    /// or resume anything. Everything else is dropped and reported; then the file is rewritten
+    /// to exactly the holds taken back.
+    pub fn restore_with(cfg: Config, pidfds: P, state_path: PathBuf) -> (Self, Reconcile) {
+        let boot_id = read_boot_id(&cfg.proc_root);
+        let mut c = Self {
+            cfg,
+            pidfds,
+            held: HashMap::new(),
+            state: Some(state_path.clone()),
+            persist_failed: false,
+            boot_id: boot_id.clone(),
+            pending: Vec::new(),
+        };
+        let loaded = state::load(&state_path, &boot_id);
+        let mut report = if loaded.from_prior_boot {
+            // A previous boot's holds: the processes are gone and the cgroups were recreated, so
+            // nothing is taken back — but each incident is reported as lost so the control plane
+            // can mark its containment gone.
+            let mut ids: Vec<String> = loaded
+                .records
+                .iter()
+                .map(|r| r.incident().to_owned())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            Reconcile {
+                lost_at_reboot: ids,
+                ..Default::default()
+            }
+        } else {
+            c.reconcile_records(loaded.records, Instant::now())
+        };
+        report.moved_aside = loaded.moved_aside;
+        report.dropped_lines = loaded.dropped_lines;
+        c.persist();
+        (c, report)
+    }
+
+    /// Re-checks the pending records once (called each tick): adopts any now in the held state,
+    /// drops+reports any past [`PENDING_WINDOW`], keeps the rest. Signal-free. Returns the delta
+    /// for the daemon to act on (mark held, rebuild the incident, re-announce) and report.
+    pub fn retry_pending(&mut self, now: Instant) -> Reconcile {
+        if self.pending.is_empty() {
+            return Reconcile::default();
+        }
+        let seen: Vec<String> = self
+            .pending
+            .iter()
+            .map(|(r, _)| r.incident().to_owned())
+            .collect();
+        let mut readopted_ids = Vec::new();
+        let mut dropped = Vec::new();
+        let mut dropped_incidents = Vec::new();
+        for (rec, clock) in std::mem::take(&mut self.pending) {
+            let inc = rec.incident().to_owned();
+            let dt = now.saturating_duration_since(clock.last);
+            // Always try to adopt first, even on the expiring tick, so a target that reached the
+            // held state right at the window's edge is taken back rather than dropped.
+            match self.try_adopt(rec) {
+                Outcome::Readopted(id) => readopted_ids.push(id),
+                Outcome::Dropped(d) => {
+                    dropped.push(d);
+                    dropped_incidents.push(inc);
+                }
+                // The stop is still in flight (pid in D): the clock does NOT accrue — keep waiting
+                // (advance `last` only), so a slow-to-land stop is never given up on.
+                Outcome::Pending {
+                    rec,
+                    in_flight: true,
+                } => self.pending.push((
+                    rec,
+                    PendClock {
+                        accrued: clock.accrued,
+                        last: now,
+                    },
+                )),
+                // Not in flight (running / stop not coming): ACCRUE this interval; drop once the
+                // cumulative not-in-flight time passes the window (so a pid flapping R↔D still
+                // expires on its total running time, not reset each dip into D).
+                Outcome::Pending {
+                    rec,
+                    in_flight: false,
+                } => {
+                    let accrued = clock.accrued + dt;
+                    if accrued >= PENDING_WINDOW {
+                        dropped.push(format!(
+                            "incident {}: never reached the held state within {}s of running; dropped",
+                            rec.incident(),
+                            PENDING_WINDOW.as_secs()
+                        ));
+                        dropped_incidents.push(rec.incident().to_owned());
+                    } else {
+                        self.pending.push((rec, PendClock { accrued, last: now }));
+                    }
+                }
+            }
+        }
+        let readopted = self.build_readopted(readopted_ids);
+        if !readopted.is_empty() || !dropped.is_empty() {
+            self.persist();
+        }
+        let (lost, sibling_lost) = self.classify_lost(&seen, &dropped_incidents);
+        Reconcile {
+            readopted,
+            dropped,
+            lost,
+            sibling_lost,
+            ..Default::default()
+        }
+    }
+
+    /// Adopts each record (adopt-only, signal-free), routing a not-yet-held one to the pending
+    /// set (first seen `now`) and a mismatched one to `dropped`.
+    fn reconcile_records(&mut self, records: Vec<Record>, now: Instant) -> Reconcile {
+        let seen: Vec<String> = records.iter().map(|r| r.incident().to_owned()).collect();
+        let mut readopted_ids = Vec::new();
+        let mut dropped = Vec::new();
+        let mut dropped_incidents = Vec::new();
+        for rec in records {
+            let inc = rec.incident().to_owned();
+            match self.try_adopt(rec) {
+                Outcome::Readopted(id) => readopted_ids.push(id),
+                Outcome::Pending { rec, .. } => self.pending.push((
+                    rec,
+                    PendClock {
+                        accrued: Duration::ZERO,
+                        last: now,
+                    },
+                )),
+                Outcome::Dropped(d) => {
+                    dropped.push(d);
+                    dropped_incidents.push(inc);
+                }
+            }
+        }
+        let (lost, sibling_lost) = self.classify_lost(&seen, &dropped_incidents);
+        Reconcile {
+            readopted: self.build_readopted(readopted_ids),
+            dropped,
+            lost,
+            sibling_lost,
+            ..Default::default()
+        }
+    }
+
+    /// Splits the reporting of dropped/unadoptable records into: `lost` — incident ids now neither
+    /// held nor pending (their containment is entirely gone); and `sibling_lost` — incident ids
+    /// still held (primary survived) that had a record dropped (a lost sibling). Both are reported
+    /// as `hold_lost`, so no drop is ever silent — neither a whole incident nor one sibling of a
+    /// surviving incident.
+    fn classify_lost(
+        &self,
+        seen: &[String],
+        dropped_incidents: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let is_held = |id: &str| self.held.contains_key(id);
+        let is_pending = |id: &str| self.pending.iter().any(|(r, _)| r.incident() == id);
+        let mut lost: Vec<String> = seen
+            .iter()
+            .filter(|id| !is_held(id) && !is_pending(id))
+            .cloned()
+            .collect();
+        lost.sort_unstable();
+        lost.dedup();
+        // A dropped record whose incident SURVIVES — already re-adopted (held) OR still pending
+        // (its primary not yet stopped) — is a lost sibling of a surviving incident. Reporting it
+        // while the incident is merely pending matters too: the primary may adopt later and the
+        // incident be re-announced with no record that this sibling was lost.
+        let mut sibling_lost: Vec<String> = dropped_incidents
+            .iter()
+            .filter(|id| is_held(id) || is_pending(id))
+            .cloned()
+            .collect();
+        sibling_lost.sort_unstable();
+        sibling_lost.dedup();
+        (lost, sibling_lost)
+    }
+
+    /// One record's adoption: cross-incident dedup, then [`Contain::adopt_unit`] /
+    /// [`Contain::adopt_pid`]'s three-way result reconstructed with the incident id.
+    fn try_adopt(&mut self, rec: Record) -> Outcome {
+        match rec {
+            Record::Unit {
+                incident,
+                unit,
+                cgroup_ino,
+            } => {
+                // Never overwrite an incident already taken back (it would drop a held pid's
+                // fd), and never let two incidents claim the same unit.
+                if self.held.contains_key(&incident)
+                    || self
+                        .held
+                        .values()
+                        .any(|h| h.target.unit.as_deref() == Some(unit.as_str()))
+                {
+                    return Outcome::Dropped(format!("unit {unit}: already held or duplicate"));
+                }
+                match self.adopt_unit(&unit, cgroup_ino) {
+                    Adopt::Took(held) => {
+                        self.held.insert(incident.clone(), held);
+                        Outcome::Readopted(incident)
+                    }
+                    Adopt::Pending { in_flight } => Outcome::Pending {
+                        rec: Record::Unit {
+                            incident,
+                            unit,
+                            cgroup_ino,
+                        },
+                        in_flight,
+                    },
+                    Adopt::Drop => Outcome::Dropped(format!("unit {unit} not frozen as recorded")),
+                }
+            }
+            Record::Pid {
+                incident,
+                pid,
+                start,
+            } => {
+                // Never let two incidents own the same pid (a crafted alias).
+                let held_elsewhere = self.held.iter().any(|(id, h)| {
+                    id != &incident
+                        && (h.target.pid == Some(pid)
+                            || h.extra.iter().any(|(e, _)| e.pid == Some(pid)))
+                });
+                if held_elsewhere {
+                    return Outcome::Dropped(format!(
+                        "pid {pid}: already held under another incident"
+                    ));
+                }
+                match self.adopt_pid(pid, start) {
+                    Adopt::Took((target, fd)) => match self.held.get_mut(&incident) {
+                        // A later pid line for the same incident is an absorbed sibling.
+                        Some(h) if h.target.unit.is_none() => {
+                            h.extra.push((target, fd));
+                            Outcome::Readopted(incident)
+                        }
+                        Some(_) => Outcome::Dropped(format!("pid {pid}: incident holds a unit")),
+                        None => {
+                            self.held.insert(
+                                incident.clone(),
+                                Held {
+                                    target,
+                                    fd: Some(fd),
+                                    cgroup_ino: None,
+                                    extra: Vec::new(),
+                                },
+                            );
+                            Outcome::Readopted(incident)
+                        }
+                    },
+                    Adopt::Pending { in_flight } => Outcome::Pending {
+                        rec: Record::Pid {
+                            incident,
+                            pid,
+                            start,
+                        },
+                        in_flight,
+                    },
+                    Adopt::Drop => Outcome::Dropped(format!("pid {pid} not stopped as recorded")),
+                }
+            }
+        }
+    }
+
+    /// The re-adopted incidents, each with its held target(s) (primary first, then absorbed
+    /// siblings), for the daemon to rebuild its bookkeeping and re-announce.
+    fn build_readopted(&self, mut ids: Vec<String>) -> Vec<Readopted> {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|incident| {
+                let h = self.held.get(&incident)?;
+                let mut targets = vec![h.target.clone()];
+                targets.extend(h.extra.iter().map(|(t, _)| t.clone()));
+                Some(Readopted { incident, targets })
+            })
+            .collect()
+    }
+
+    /// Adopts a frozen unit. `Drop` when the name is malformed (no knob-path traversal), the
+    /// cgroup is gone or has a different inode, or the freeze knob is not 1 (thawed / not ours).
+    /// `Took` whenever the knob is 1 — the freeze knob IS the containment, so a unit is never
+    /// `Pending` (unlike a pid): it is adopted at once whatever `cgroup.events: frozen` reads, with
+    /// a pidfd opened for a process in the cgroup (if any) so a later `kill` verdict has a handle
+    /// to wait on. No write, no signal. (Matches `freeze`, which marks a unit held the moment the
+    /// write of "1" succeeds, without waiting on `cgroup.events`.)
+    fn adopt_unit(&self, unit: &str, cgroup_ino: u64) -> Adopt<Held<P::Handle>> {
+        if check_unit(unit).is_err() || refuse_own_unit(&self.cfg, unit).is_err() {
+            return Adopt::Drop;
+        }
+        if cgroup_ino_of(&self.cfg.cgroup_root, unit).ok() != Some(cgroup_ino) {
+            return Adopt::Drop;
+        }
+        let knob = knob(&self.cfg.cgroup_root, unit, "cgroup.freeze");
+        // cgroup.freeze == 1 IS the containment (exactly as the run-time freeze treats a
+        // successful write of "1" as held — see `do_freeze`), so adopt it as HELD at once whatever
+        // `cgroup.events: frozen` reads: `frozen 0` only means the kernel has not quiesced every
+        // task yet (one may be in uninterruptible I/O), which could stay 0 indefinitely. A unit
+        // therefore has NO pending state. cgroup.freeze == 0 means someone thawed it: drop +
+        // report at once (handled here as not-"1").
+        if !fs::read(&knob).is_ok_and(|b| b.trim_ascii() == b"1") {
+            return Adopt::Drop;
+        }
+        let dir = self.cfg.cgroup_root.join("system.slice").join(unit);
+        let fd = fs::read_to_string(dir.join("cgroup.procs"))
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<i32>().ok()))
+            .and_then(|pid| self.pidfds.open(pid).ok());
+        Adopt::Took(Held {
+            target: Target {
+                pid: None,
+                comm: None,
+                unit: Some(unit.to_owned()),
+                start: None,
+            },
+            fd,
+            cgroup_ino: Some(cgroup_ino),
+            extra: Vec::new(),
+        })
+    }
+
+    /// Adopts a SIGSTOP'd pid. `Drop` when identity can't be established (no start, implausible/
+    /// self/parent pid, process gone, a reused pid whose start differs, a zombie) or the process
+    /// is protected. `Pending` when identity matches but it is not yet group-stopped (its SIGSTOP
+    /// may still be in flight). `Took` once in state `T`. Opening the pidfd pins the process (so
+    /// /proc reads are of it, not a reuse); NO signal is sent, ever. `t` (ptrace-stop) is a
+    /// debugger's hold, not ours, so it never counts as stopped.
+    fn adopt_pid(&self, pid: i32, start: Option<u64>) -> Adopt<(Target, P::Handle)> {
+        let Some(want) = start else {
+            return Adopt::Drop;
+        };
+        if pid <= 1 || pid == self.cfg.self_pid || pid == self.cfg.parent_pid {
+            return Adopt::Drop;
+        }
+        let Ok(fd) = self.pidfds.open(pid) else {
+            return Adopt::Drop;
+        };
+        let Ok(stat) = fs::read(self.cfg.proc_root.join(pid.to_string()).join("stat")) else {
+            return Adopt::Drop;
+        };
+        if start_time(&stat) != Some(want) {
+            return Adopt::Drop;
+        }
+        // The process state is the first field after the final ')'.
+        let Some(state) = stat
+            .get(stat.iter().rposition(|&b| b == b')').map_or(0, |i| i + 1)..)
+            .and_then(|rest| rest.iter().find(|b| !b.is_ascii_whitespace()).copied())
+        else {
+            return Adopt::Drop;
+        };
+        if matches!(state, b'Z' | b'X') {
+            return Adopt::Drop;
+        }
+        let mut comm = match fs::read(self.cfg.proc_root.join(pid.to_string()).join("comm")) {
+            Ok(c) => c,
+            Err(_) => return Adopt::Drop,
+        };
+        if comm.last() == Some(&b'\n') {
+            comm.pop();
+        }
+        // Never take responsibility for a protected process (a hand-edited record could name
+        // one): the same guards a fresh pid-only freeze applies.
+        if protected_comm(&self.cfg, pid, &comm) || protected_cgroup(&self.cfg, pid).is_err() {
+            return Adopt::Drop;
+        }
+        let target = Target {
+            pid: Some(pid),
+            comm: Some(String::from_utf8_lossy(&comm).into_owned()),
+            unit: None,
+            start: Some(want),
+        };
+        // `T` is a group-stop: adopt at once. `D` (uninterruptible sleep) means our SIGSTOP is
+        // genuinely in flight — it cannot take effect until the task leaves D — so stay pending
+        // with the clock stopped (never give up on a slow-to-land stop). Anything else (R/S/`t`)
+        // is a running process whose stop is not (yet) coming: stay pending with the clock
+        // running, so a hand-edited record for a running process, or one that never stops, is
+        // dropped after the bounded window. Never a signal either way.
+        //
+        // Accepted residual: a `T` here is assumed to be our own SIGSTOP that landed. We cannot
+        // prove the provenance of a stop. The one case where this adopts a stop that is NOT ours:
+        // the old daemon crashed in the ~microsecond window between writing this pid's write-ahead
+        // record and sending the SIGSTOP, AND an administrator independently stopped this exact
+        // pid+start before adoption. A later control-plane thaw would then SIGCONT a process the
+        // admin had stopped — worst case, resuming a process we ourselves had already flagged.
+        match state {
+            b'T' => Adopt::Took((target, fd)),
+            b'D' => Adopt::Pending { in_flight: true },
+            _ => Adopt::Pending { in_flight: false },
+        }
+    }
+
+    /// Whether an executor incident holds `pid` on its own pid (a pid-mode SIGSTOP) as the same
+    /// live process, OR a pending restart-record is waiting to re-adopt that exact process. Unit
+    /// holds (a frozen cgroup) are excluded: there the freeze is the containment and a member's
+    /// pre-verdict stop must still be lifted. The single resume gate.
     pub fn holds_pid(&self, pid: i32) -> bool {
         let same = |start: Option<u64>| {
             start.is_none_or(|want| proc_start(&self.cfg.proc_root, pid) == Some(want))
         };
-        self.held
+        let held_by_incident = self
+            .held
             .values()
             .filter(|h| h.cgroup_ino.is_none())
             .any(|h| {
@@ -661,7 +1230,51 @@ impl<P: Pidfds> Contain<P> {
                     || h.extra
                         .iter()
                         .any(|(e, _)| e.pid == Some(pid) && same(e.start))
-            })
+            });
+        // A pending restart-record waiting to re-adopt this exact process also "holds" it: a local
+        // resume must not lift a stop that reconciliation is about to take back. This closes the
+        // race where an expiry tick resumed a pid before retry_pending adopted it — so tick order
+        // between expiry and retry no longer matters.
+        let pending_adopt = self.pending.iter().any(
+            |(r, _)| matches!(r, Record::Pid { pid: p, start, .. } if *p == pid && same(*start)),
+        );
+        held_by_incident || pending_adopt
+    }
+
+    /// Whether the executor still holds `incident_id`. The pipeline re-checks this before it
+    /// re-marks/re-opens a re-adopted incident, so a control-plane Thaw landing between adoption
+    /// and that bookkeeping is not undone by a stale re-mark.
+    pub fn holds_incident(&self, incident_id: &str) -> bool {
+        self.held.contains_key(incident_id)
+    }
+
+    /// Tamper re-assert (owner-side): the ONLY place outside an active freeze/hold that writes a
+    /// freezer knob or re-stops a pid. Each re-asserts ONLY while the executor STILL holds
+    /// `incident` — checked here, in the same `&self` critical section as the write/signal (the
+    /// pipeline calls these under the executor lock). So a control-plane Thaw that removed the
+    /// incident is never undone by tamper re-assert. `Ok(true)` = re-asserted, `Ok(false)` = the
+    /// incident is no longer held, nothing done. (cgroup inode pinning is Change D.)
+    pub fn reassert_freeze(&self, incident: &str, dir: &Path) -> io::Result<bool> {
+        if !self.held.contains_key(incident) {
+            return Ok(false);
+        }
+        write_knob(&dir.join("cgroup.freeze"), b"1").map(|()| true)
+    }
+
+    pub fn reassert_move(&self, incident: &str, dir: &Path, pid: i32) -> io::Result<bool> {
+        if !self.held.contains_key(incident) {
+            return Ok(false);
+        }
+        write_knob(&dir.join("cgroup.procs"), pid.to_string().as_bytes()).map(|()| true)
+    }
+
+    pub fn reassert_stop(&self, incident: &str, pid: i32) -> io::Result<bool> {
+        if !self.held.contains_key(incident) {
+            return Ok(false);
+        }
+        // Open a pidfd first, then stop THROUGH it — never a bare-pid kill, same as every stop.
+        let fd = self.pidfds.open(pid)?;
+        self.pidfds.send(&fd, Signal::Stop).map(|()| true)
     }
 
     /// SLM path ONLY: freezes `target` and holds it under `incident_id`. Never wire this
@@ -675,7 +1288,10 @@ impl<P: Pidfds> Contain<P> {
     pub fn release(&mut self, incident_id: &str) -> Result<String, Error> {
         let qi = quote(incident_id, NAME_CHARS);
         match self.held.remove(incident_id) {
-            Some(_) => Ok(format!("released incident {qi}; target left as it is")),
+            Some(_) => {
+                self.persist();
+                Ok(format!("released incident {qi}; target left as it is"))
+            }
             None => Err(Error(format!("refused: incident {qi} not frozen by us"))),
         }
     }
@@ -745,14 +1361,24 @@ impl<P: Pidfds> Contain<P> {
         self.pidfds
             .send(&fd, Signal::Probe)
             .map_err(|_| "refused: process exited during checks")?;
-        self.pidfds
-            .send(&fd, Signal::Stop)
-            .map_err(|e| format!("SIGSTOP failed: {e}"))?;
+        // Pin identity for a restart: record the start now (the probe above proved the pid), so a
+        // re-adoption can prove this sibling's identity — a start-less pid record is dropped.
+        let start = t.start.or_else(|| proc_start(&self.cfg.proc_root, pid));
+        // Record the sibling BEFORE its SIGSTOP (same write-before-hold rule as freeze).
+        self.persist_with(&[Record::Pid {
+            incident: incident.to_owned(),
+            pid,
+            start,
+        }]);
+        if let Err(e) = self.pidfds.send(&fd, Signal::Stop) {
+            self.persist();
+            return Err(format!("SIGSTOP failed: {e}"));
+        }
         self.held
             .get_mut(incident)
             .expect("incident present above")
             .extra
-            .push((t.clone(), fd));
+            .push((Target { start, ..t.clone() }, fd));
         Ok(format!("held sibling pid {pid} (SIGSTOP): incident {qi}"))
     }
 
@@ -761,6 +1387,10 @@ impl<P: Pidfds> Contain<P> {
     fn prune_stale(&mut self) {
         let (cfg, pidfds) = (&self.cfg, &self.pidfds);
         self.held.retain(|_, h| !stale(cfg, pidfds, h));
+        // `stale` can also promote a surviving sibling into the primary slot without changing
+        // the count, so always rewrite rather than compare lengths — the file then matches the
+        // held map even if an early return follows.
+        self.persist();
     }
 
     /// Network path: a verdict on what the VM froze under `incident_id`. `target`, if given,
@@ -771,7 +1401,11 @@ impl<P: Pidfds> Contain<P> {
         verdict: Verdict,
         target: Option<&Target>,
     ) -> Result<String, Error> {
-        self.do_act(incident_id, verdict, target).map_err(Error)
+        let r = self.do_act(incident_id, verdict, target).map_err(Error);
+        // Whatever the verdict did (removed the incident, pruned a stale one, or nothing), the
+        // on-disk set now reflects the held map.
+        self.persist();
+        r
     }
 
     fn do_freeze(&mut self, incident: &str, t: &Target) -> Result<String, String> {
@@ -832,6 +1466,7 @@ impl<P: Pidfds> Contain<P> {
                 .map_err(|_| "refused: process exited during checks")?;
         }
         let mut cgroup_ino = None;
+        let mut start = t.start;
         let how = if let Some(unit) = &t.unit {
             let qu = quote(unit, NAME_CHARS);
             // Before the write: if the unit restarts in between, the record goes stale (and
@@ -846,20 +1481,43 @@ impl<P: Pidfds> Contain<P> {
                     "unit {qu} was already frozen, not by us; nothing held"
                 ));
             }
-            write_knob(&knob, b"1").map_err(|e| format!("cannot freeze unit {qu}: {e}"))?;
+            // Persist the record BEFORE the freeze takes effect: a crash in between leaves a
+            // record of a not-yet-frozen unit, which reconciliation drops. On a write failure,
+            // containment still happens (reported once); on a freeze failure, undo the record.
+            self.persist_with(&[Record::Unit {
+                incident: incident.to_owned(),
+                unit: unit.clone(),
+                cgroup_ino: ino,
+            }]);
+            if let Err(e) = write_knob(&knob, b"1") {
+                self.persist();
+                return Err(format!("cannot freeze unit {qu}: {e}"));
+            }
             format!("frozen unit {qu} (cgroup)")
         } else {
-            let Some(fd) = &fd else {
+            let Some(fdref) = &fd else {
                 return Err("refused: nothing to freeze".into());
             };
+            let pid = t.pid.ok_or("refused: nothing to freeze")?;
+            // Pin identity for a restart: record the start time now (the pidfd above proved this
+            // is the intended process), so the persisted record can always prove identity on
+            // re-adoption. A pid record with no start is dropped on restart — which, for a pid
+            // that is still stopped, would strand it with nothing left to thaw it.
+            start = t.start.or_else(|| proc_start(&self.cfg.proc_root, pid));
+            self.persist_with(&[Record::Pid {
+                incident: incident.to_owned(),
+                pid,
+                start,
+            }]);
             // SIGSTOP freezes only this thread group, not its children, and a same-uid sibling can SIGCONT it; with a unit the whole cgroup is frozen instead.
-            self.pidfds
-                .send(fd, Signal::Stop)
-                .map_err(|e| format!("SIGSTOP failed: {e}"))?;
+            if let Err(e) = self.pidfds.send(fdref, Signal::Stop) {
+                self.persist();
+                return Err(format!("SIGSTOP failed: {e}"));
+            }
             "frozen pid (SIGSTOP)".to_owned()
         };
         let held = Held {
-            target: t.clone(),
+            target: Target { start, ..t.clone() },
             fd,
             cgroup_ino,
             extra: Vec::new(),
@@ -1445,24 +2103,6 @@ fn write_knob(path: &Path, value: &[u8]) -> io::Result<()> {
         .write(true)
         .open(path)?
         .write_all(value)
-}
-
-/// Tamper re-assert primitives, owner-side: the only place OUTSIDE a held incident that writes a
-/// freezer knob or re-stops a pid, so every freeze/signal in the workspace stays in this module.
-/// The pipeline detects the tamper and calls these; the cgroup inode pinning is a later change.
-pub fn reassert_freeze(dir: &Path) -> io::Result<()> {
-    write_knob(&dir.join("cgroup.freeze"), b"1")
-}
-
-pub fn reassert_move(dir: &Path, pid: i32) -> io::Result<()> {
-    write_knob(&dir.join("cgroup.procs"), pid.to_string().as_bytes())
-}
-
-pub fn reassert_stop(pid: i32) -> io::Result<()> {
-    let pidfds = SysPidfds;
-    // Open a pidfd first, then stop THROUGH it — never a bare-pid kill, same as every other stop.
-    let fd = pidfds.open(pid)?;
-    pidfds.send(&fd, Signal::Stop)
 }
 
 /// Hostile text for a message: truncated by chars, then quoted with Rust's escaping, which

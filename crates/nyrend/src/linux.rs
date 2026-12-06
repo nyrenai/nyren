@@ -107,6 +107,15 @@ pub fn run() -> Result<()> {
         }
     }
     let args = Args::parse();
+    // Warnings and errors to stderr, which the unit sends to the journal; the journal stamps
+    // the time. No line carries the licence key.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
     eprintln!("nyrend: version {}", env!("CARGO_PKG_VERSION"));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

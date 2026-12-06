@@ -560,6 +560,7 @@ impl Pipeline {
             let mut cfg = Config::new(g.clone());
             cfg.evidence = Some(Arc::new(EvidenceAdapter(evidence.clone())));
             cfg.licence_key = opts.licence_key.clone();
+            cfg.status_path = Some(nyren_uplink::STATUS_PATH.into());
             if opts.licence_gate && opts.profile.licence_gate {
                 let timing = licence::Timing::from_env();
                 cfg.licence_every = timing.every;

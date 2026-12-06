@@ -66,8 +66,9 @@ pub struct Config {
     /// TLS for `wss://` and the gateway; `None`: [`tls_config`].
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// One line on how the last connect went, rewritten when that changes: `<pid> accepted 0 -`,
-    /// `<pid> refused <http status> <reason>` or `<pid> failed 0 <reason>`, the reason one of a
-    /// fixed set (never text from the network). `None`: not written.
+    /// `<pid> refused <http status> <reason>`, or `<pid> failed <http status or 0> <reason>` for
+    /// no answer, a 429 or a 5xx; the reason is one of a fixed set (never text from the network).
+    /// `None`: not written.
     pub status_path: Option<PathBuf>,
 }
 

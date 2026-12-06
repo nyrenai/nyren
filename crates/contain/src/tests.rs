@@ -47,6 +47,9 @@ struct Fake {
     dead: Rc<RefCell<HashSet<i32>>>,
     /// Pids that never exit, whatever they're sent.
     stuck: Rc<RefCell<HashSet<i32>>>,
+    /// Pids whose every signal (probe included) fails with a TRANSIENT, non-ESRCH error — the
+    /// uncertain path: liveness must KEEP such a hold, never prune or thaw it.
+    flaky: Rc<RefCell<HashSet<i32>>>,
 }
 
 struct FakeFd {
@@ -73,7 +76,12 @@ impl Pidfds for Fake {
 
     fn send(&self, fd: &FakeFd, sig: Signal) -> io::Result<()> {
         if self.dead.borrow().contains(&fd.pid) {
-            return Err(io::Error::other("no such process"));
+            // ESRCH: positive evidence the process is gone, as the real pidfd probe reports.
+            return Err(io::Error::from_raw_os_error(ESRCH));
+        }
+        if self.flaky.borrow().contains(&fd.pid) {
+            // EPERM (1): a transient, non-ESRCH error — liveness classifies this Uncertain.
+            return Err(io::Error::from_raw_os_error(1));
         }
         self.log.borrow_mut().push(Sig(fd.pid, sig));
         Ok(())
@@ -110,6 +118,7 @@ struct Fx {
     log: Log,
     dead: Rc<RefCell<HashSet<i32>>>,
     stuck: Rc<RefCell<HashSet<i32>>>,
+    flaky: Rc<RefCell<HashSet<i32>>>,
     c: Contain<Fake>,
     _serial: MutexGuard<'static, ()>,
 }
@@ -141,11 +150,13 @@ impl Fx {
         let fake = Fake::default();
         let (log, dead) = (Rc::clone(&fake.log), Rc::clone(&fake.dead));
         let stuck = Rc::clone(&fake.stuck);
+        let flaky = Rc::clone(&fake.flaky);
         let fx = Self {
             root,
             log,
             dead,
             stuck,
+            flaky,
             c: Contain::with_pidfds(cfg, fake),
             _serial: serial,
         };
@@ -174,6 +185,7 @@ impl Fx {
             log: Rc::clone(&self.log),
             dead: Rc::clone(&self.dead),
             stuck: Rc::clone(&self.stuck),
+            flaky: Rc::clone(&self.flaky),
         }
     }
 
@@ -2191,6 +2203,128 @@ fn hold_also_on_a_drained_incident_is_refused() {
     fx.proc(501, "xmrig", None);
     let r = fx.refused(|fx| fx.hold_also("i1", pid_t(501, "xmrig")));
     assert!(r.contains("not frozen by us"), "{r}");
+}
+
+// --- positive-evidence rule: a transient error is NOT proof the target is gone ---
+
+#[test]
+fn a_transient_probe_error_keeps_the_hold_and_is_retryable() {
+    // A probe that fails for a TRANSIENT reason (not ESRCH) is not proof the process exited. A
+    // thaw must not report it resumed or drop the record — it is kept and reported retryable,
+    // and once the error clears the thaw lands.
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    fx.flaky.borrow_mut().insert(500);
+    let r = fx.act(Verdict::Thaw, "i1", None).unwrap_err().0;
+    assert!(r.contains("retryable"), "{r}");
+    // Kept, and no SIGCONT reported as landing on a pid we could not verify.
+    assert!(fx.c.holds_incident("i1"));
+    assert!(!fx.sent().contains(&Sig(500, Cont)));
+    // Error clears: the thaw now resumes it and releases the incident.
+    fx.flaky.borrow_mut().clear();
+    let before = fx.sent().len();
+    assert!(fx.act(Verdict::Thaw, "i1", None).is_ok());
+    assert!(fx.sent()[before..].contains(&Sig(500, Cont)));
+    assert!(!fx.c.holds_incident("i1"));
+}
+
+#[test]
+fn prune_keeps_a_record_whose_probe_is_only_transiently_failing() {
+    // A freeze prunes stale records first. A record whose pid probe fails TRANSIENTLY is not
+    // stale: it must survive the prune (its fd not closed), unlike a positively-gone pid.
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("p1", pid_t(500, "xmrig")).is_ok());
+    fx.flaky.borrow_mut().insert(500);
+    assert!(fx.freeze("p2", pid_t(501, "xmrig")).is_ok());
+    assert!(fx.c.holds_incident("p1"));
+    assert!(!fx.events().contains(&Close(500)));
+    // Once the probe recovers, the record thaws normally.
+    fx.flaky.borrow_mut().clear();
+    assert!(fx.act(Verdict::Thaw, "p1", None).is_ok());
+}
+
+#[test]
+fn a_flaky_sibling_is_kept_not_stranded_when_the_primary_exits() {
+    // Primary positively gone (pruned, promoted away); the surviving sibling's probe is flaky.
+    // The incident is NOT stale — the sibling may still be stopped — so a thaw is retryable and
+    // the hold is kept, never silently dropped.
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("i1", pid_t(500, "xmrig")).is_ok());
+    assert!(fx.hold_also("i1", pid_t(501, "xmrig")).is_ok());
+    fx.dead.borrow_mut().insert(500); // primary positively gone
+    fx.flaky.borrow_mut().insert(501); // sibling uncertain
+    let r = fx.act(Verdict::Thaw, "i1", None).unwrap_err().0;
+    assert!(r.contains("retryable"), "{r}");
+    assert!(fx.c.holds_incident("i1"));
+    // Recover: the promoted sibling resumes.
+    fx.flaky.borrow_mut().clear();
+    assert!(fx.act(Verdict::Thaw, "i1", None).is_ok());
+    assert!(fx.sent().contains(&Sig(501, Cont)));
+}
+
+#[test]
+fn unit_live_classifies_present_gone_and_uncertain() {
+    // `unit_live` is the unit-mode half of the positive-evidence rule. Present only on the exact
+    // cgroup (same inode); Gone on a removed or re-created cgroup; Uncertain on a transient read
+    // error (here ENOTDIR, system.slice replaced by a file) — never mistaken for NotFound.
+    let base = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!(
+            "unit-live-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+    let slice = base.join("system.slice");
+    fs::create_dir_all(slice.join("evil.service")).unwrap();
+    let ino = fs::metadata(slice.join("evil.service")).unwrap().ino();
+    assert_eq!(unit_live(&base, "evil.service", Some(ino)), Live::Present);
+    assert_eq!(unit_live(&base, "evil.service", Some(ino ^ 1)), Live::Gone);
+    assert_eq!(unit_live(&base, "missing.service", Some(ino)), Live::Gone);
+    let base2 = base.join("f");
+    fs::create_dir_all(base2.join("system.slice").parent().unwrap()).unwrap();
+    fs::write(base2.join("system.slice"), b"x").unwrap();
+    assert_eq!(
+        unit_live(&base2, "evil.service", Some(ino)),
+        Live::Uncertain
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_transient_cgroup_read_at_adopt_keeps_the_record_pending() {
+    // adopt_pid's protection check reads /proc/<pid>/cgroup. A TRANSIENT read failure (here EISDIR
+    // — the path is a directory, not NotFound) must keep the record Pending for retry, not Drop it
+    // and report the hold lost while the pid stays SIGSTOP'd with nothing left to thaw it.
+    let mut fx = Fx::persisting();
+    fx.proc(500, "xmrig", None);
+    fx.stat_state(500, 1000, 'T');
+    assert!(fx.freeze("i1", pid_at(500, "xmrig", 1000)).is_ok());
+    // Make /proc/500/cgroup unreadable-but-present: replace the file with a directory (EISDIR).
+    let cg = fx.root.join("proc/500/cgroup");
+    fs::remove_file(&cg).unwrap();
+    fs::create_dir(&cg).unwrap();
+    let r = fx.restart();
+    assert!(
+        r.readopted.is_empty() && r.dropped.is_empty() && r.lost.is_empty(),
+        "a transient cgroup read must keep the record pending, not drop it: {r:?}"
+    );
+    // Clear the transient condition; a retry adopts it with no signal.
+    fs::remove_dir(&cg).unwrap();
+    fx.proc(500, "xmrig", None);
+    fx.stat_state(500, 1000, 'T');
+    let r = fx.retry(Duration::from_secs(1));
+    assert_eq!(
+        ids(&r),
+        ["i1"],
+        "adopted once the cgroup is readable again: {r:?}"
+    );
 }
 
 // --- echoing hostile text ---

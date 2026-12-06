@@ -1101,29 +1101,44 @@ impl<P: Pidfds> Contain<P> {
             .collect()
     }
 
-    /// Adopts a frozen unit. `Drop` when the name is malformed (no knob-path traversal), the
-    /// cgroup is gone or has a different inode, or the freeze knob is not 1 (thawed / not ours).
-    /// `Took` whenever the knob is 1 — the freeze knob IS the containment, so a unit is never
-    /// `Pending` (unlike a pid): it is adopted at once whatever `cgroup.events: frozen` reads, with
-    /// a pidfd opened for a process in the cgroup (if any) so a later `kill` verdict has a handle
-    /// to wait on. No write, no signal. (Matches `freeze`, which marks a unit held the moment the
-    /// write of "1" succeeds, without waiting on `cgroup.events`.)
+    /// Adopts a frozen unit. `Drop` on POSITIVE evidence it is not ours: a malformed name, the
+    /// cgroup gone or holding a different inode, or the freeze knob readable and not 1 (thawed /
+    /// not ours). `Pending` only on a TRANSIENT read failure of the inode or the knob (keep +
+    /// re-check, don't drop a freeze that may still be in place — the positive-evidence rule).
+    /// `Took` once the knob reads 1 — the freeze knob IS the containment, so a readable "1" is
+    /// adopted at once whatever `cgroup.events: frozen` reads (`frozen 0` only means the kernel has
+    /// not quiesced every task yet and could stay 0 indefinitely), with a pidfd opened for a
+    /// process in the cgroup (if any) so a later `kill` verdict has a handle to wait on. No write,
+    /// no signal. (Matches `freeze`, which marks a unit held the moment the write of "1" succeeds,
+    /// without waiting on `cgroup.events`.)
     fn adopt_unit(&self, unit: &str, cgroup_ino: u64) -> Adopt<Held<P::Handle>> {
         if check_unit(unit).is_err() || refuse_own_unit(&self.cfg, unit).is_err() {
             return Adopt::Drop;
         }
-        if cgroup_ino_of(&self.cfg.cgroup_root, unit).ok() != Some(cgroup_ino) {
-            return Adopt::Drop;
+        // Positive evidence only: the recorded cgroup must still be there with the SAME inode.
+        // A removed or re-created cgroup (different/absent inode) is a stop/restart — Drop. A
+        // transient read failure leaves it uncertain, so stay Pending and re-check next tick
+        // rather than drop (and report lost) a freeze that is in fact still in place.
+        match unit_live(&self.cfg.cgroup_root, unit, Some(cgroup_ino)) {
+            Live::Present => {}
+            Live::Gone => return Adopt::Drop,
+            Live::Uncertain => return Adopt::Pending { in_flight: true },
         }
         let knob = knob(&self.cfg.cgroup_root, unit, "cgroup.freeze");
         // cgroup.freeze == 1 IS the containment (exactly as the run-time freeze treats a
         // successful write of "1" as held — see `do_freeze`), so adopt it as HELD at once whatever
         // `cgroup.events: frozen` reads: `frozen 0` only means the kernel has not quiesced every
-        // task yet (one may be in uninterruptible I/O), which could stay 0 indefinitely. A unit
-        // therefore has NO pending state. cgroup.freeze == 0 means someone thawed it: drop +
-        // report at once (handled here as not-"1").
-        if !fs::read(&knob).is_ok_and(|b| b.trim_ascii() == b"1") {
-            return Adopt::Drop;
+        // task yet (one may be in uninterruptible I/O), which could stay 0 indefinitely. So a unit
+        // never pends on `frozen 0`; it pends ONLY when the knob itself cannot be read (transient),
+        // handled below. cgroup.freeze == 0 means someone thawed it: drop + report (not-"1").
+        match fs::read(&knob) {
+            Ok(b) if b.trim_ascii() == b"1" => {}
+            // Readable but not "1": someone thawed it (or it was never ours) — drop + report.
+            Ok(_) => return Adopt::Drop,
+            // A missing freeze knob on an existing cgroup cannot be a freeze of ours — drop.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Adopt::Drop,
+            // Transient read failure: keep pending and re-check, don't drop a possible freeze.
+            Err(_) => return Adopt::Pending { in_flight: true },
         }
         let dir = self.cfg.cgroup_root.join("system.slice").join(unit);
         let fd = fs::read_to_string(dir.join("cgroup.procs"))
@@ -1156,14 +1171,25 @@ impl<P: Pidfds> Contain<P> {
         if pid <= 1 || pid == self.cfg.self_pid || pid == self.cfg.parent_pid {
             return Adopt::Drop;
         }
-        let Ok(fd) = self.pidfds.open(pid) else {
-            return Adopt::Drop;
+        // Positive evidence only (as in `liveness`): ESRCH / a missing /proc entry is the pid
+        // gone (Drop); any other, transient error keeps the record pending so a flaky open or
+        // /proc read at restore never drops — and reports lost — a hold that is still in place.
+        let fd = match self.pidfds.open(pid) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(ESRCH) => return Adopt::Drop,
+            Err(_) => return Adopt::Pending { in_flight: true },
         };
-        let Ok(stat) = fs::read(self.cfg.proc_root.join(pid.to_string()).join("stat")) else {
-            return Adopt::Drop;
+        let stat = match fs::read(self.cfg.proc_root.join(pid.to_string()).join("stat")) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Adopt::Drop,
+            Err(_) => return Adopt::Pending { in_flight: true },
         };
-        if start_time(&stat) != Some(want) {
-            return Adopt::Drop;
+        match start_time(&stat) {
+            Some(got) if got == want => {}
+            // A different start time is positive evidence of a reused pid — drop it.
+            Some(_) => return Adopt::Drop,
+            // Unparseable stat (a torn/odd read, not proof of a different pid): keep + retry.
+            None => return Adopt::Pending { in_flight: true },
         }
         // The process state is the first field after the final ')'.
         let Some(state) = stat
@@ -1177,15 +1203,20 @@ impl<P: Pidfds> Contain<P> {
         }
         let mut comm = match fs::read(self.cfg.proc_root.join(pid.to_string()).join("comm")) {
             Ok(c) => c,
-            Err(_) => return Adopt::Drop,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Adopt::Drop,
+            Err(_) => return Adopt::Pending { in_flight: true },
         };
         if comm.last() == Some(&b'\n') {
             comm.pop();
         }
         // Never take responsibility for a protected process (a hand-edited record could name
-        // one): the same guards a fresh pid-only freeze applies.
-        if protected_comm(&self.cfg, pid, &comm) || protected_cgroup(&self.cfg, pid).is_err() {
-            return Adopt::Drop;
+        // one): the same guards a fresh pid-only freeze applies. Three-valued at adopt time so a
+        // TRANSIENT read of the files the check needs keeps the record Pending (retry) rather than
+        // dropping a live hold — unlike the freeze path, where unreadable = protected = refuse.
+        match adopt_protection(&self.cfg, pid, &comm) {
+            AdoptProt::Clear => {}
+            AdoptProt::Protected => return Adopt::Drop,
+            AdoptProt::Uncertain => return Adopt::Pending { in_flight: true },
         }
         let target = Target {
             pid: Some(pid),
@@ -1386,10 +1417,13 @@ impl<P: Pidfds> Contain<P> {
     /// so a stale record can't block freezing the next instance.
     fn prune_stale(&mut self) {
         let (cfg, pidfds) = (&self.cfg, &self.pidfds);
-        self.held.retain(|_, h| !stale(cfg, pidfds, h));
-        // `stale` can also promote a surviving sibling into the primary slot without changing
-        // the count, so always rewrite rather than compare lengths — the file then matches the
-        // held map even if an early return follows.
+        // Drop a record only on POSITIVE evidence its target is gone; an uncertain (transient)
+        // read KEEPS it, so a flaky probe never un-holds a live target — the next tick re-checks
+        // and prunes it once the error clears. `liveness` can also promote a surviving sibling
+        // into the primary slot without changing the count, so always rewrite rather than compare
+        // lengths — the file then matches the held map even if an early return follows.
+        self.held
+            .retain(|_, h| liveness(cfg, pidfds, h) != Live::Gone);
         self.persist();
     }
 
@@ -1584,11 +1618,23 @@ impl<P: Pidfds> Contain<P> {
             .held
             .get_mut(incident)
             .ok_or_else(|| format!("refused: incident {qi} not frozen by us"))?;
-        if stale(&self.cfg, &self.pidfds, h) {
-            self.held.remove(incident);
-            return Err(format!(
-                "refused: incident {qi}'s target is gone (unit restarted or stopped, or process exited); nothing done"
-            ));
+        match liveness(&self.cfg, &self.pidfds, h) {
+            Live::Present => {}
+            Live::Gone => {
+                self.held.remove(incident);
+                return Err(format!(
+                    "refused: incident {qi}'s target is gone (unit restarted or stopped, or process exited); nothing done"
+                ));
+            }
+            // Positive-evidence rule: a transient failure to verify the target (EPERM/EIO/EINTR,
+            // an unreadable /proc or cgroup) is NOT proof it is gone. Keep the hold and signal
+            // nothing — a flaky probe must never thaw or strand a live hold — and report it as
+            // retryable so the control plane re-issues the verdict once the error clears.
+            Live::Uncertain => {
+                return Err(format!(
+                    "retryable: incident {qi}'s target could not be verified (transient error); hold kept, retry"
+                ));
+            }
         }
         if let Some(t) = target {
             check_target(t, &self.cfg)?;
@@ -1622,8 +1668,12 @@ impl<P: Pidfds> Contain<P> {
                     h.fd.as_ref().ok_or("refused: no held pidfd")?;
                     let mut stuck = false;
                     for fd in h.fd.iter().chain(h.extra.iter().map(|(_, fd)| fd)) {
+                        // A SIGCONT that fails only because the pid is POSITIVELY gone (ESRCH) is
+                        // fine — nothing to resume. A failure with the pid still present, OR a
+                        // transient error that leaves its state uncertain, keeps the incident so
+                        // the thaw is retried, rather than report a process resumed that wasn't.
                         if self.pidfds.send(fd, Signal::Cont).is_err()
-                            && self.pidfds.send(fd, Signal::Probe).is_ok()
+                            && probe_live(&self.pidfds, fd) != Live::Gone
                         {
                             stuck = true;
                         }
@@ -1737,16 +1787,38 @@ impl<P: Pidfds> Contain<P> {
                 match stopped {
                     Ok(detail) => {
                         // Stopping the primary's unit cgroup.kills everything in it, but an
-                        // absorbed sibling may live in another cgroup: SIGKILL any that survive
-                        // so no held process is left stopped once the incident is gone.
-                        for (_, fd) in &h.extra {
-                            if self.pidfds.send(fd, Signal::Probe).is_ok() {
-                                let _ = self.pidfds.send(fd, Signal::Kill);
-                                let _ = self.pidfds.wait_exit(fd, KILL_WAIT);
+                        // absorbed sibling may live in another cgroup: SIGKILL every sibling,
+                        // best-effort and unconditionally, so none is left STOPPED once the incident
+                        // is gone. A SIGKILL to an already-exited pidfd is a no-op (ESRCH), so this
+                        // never strands one by skipping it on a flaky probe; it also never promotes
+                        // a sibling and re-derives a second unit to stop (kill is the whole point of
+                        // StopUnit — the sibling dies, it is not re-held for a widening retry).
+                        //
+                        // Accepted residual (v0.1.4; decoupled confirm-and-retry is v0.1.5): a
+                        // sibling still not exited after KILL_WAIT is TYPICALLY in uninterruptible
+                        // sleep, where SIGKILL (which cannot be caught or ignored) reaps it the
+                        // instant it leaves that state, so it never runs its own code again; the
+                        // incident is released now (not re-held, which would widen a retry to a
+                        // unit-wide stop). The report states only what was observed — the exit was
+                        // not confirmed — without asserting the cause or that the signal landed.
+                        let mut unconfirmed = Vec::new();
+                        for (t, fd) in &h.extra {
+                            let _ = self.pidfds.send(fd, Signal::Kill);
+                            if !self.pidfds.wait_exit(fd, KILL_WAIT).unwrap_or(false)
+                                && probe_live(&self.pidfds, fd) != Live::Gone
+                                && let Some(pid) = t.pid
+                            {
+                                unconfirmed.push(pid);
                             }
                         }
                         self.held.remove(incident);
-                        Ok(detail)
+                        if unconfirmed.is_empty() {
+                            Ok(detail)
+                        } else {
+                            Ok(format!(
+                                "{detail}; exit not confirmed for sibling pid(s) {unconfirmed:?} (SIGKILL issued best-effort)"
+                            ))
+                        }
                     }
                     Err(detail) => {
                         // Kept, and re-frozen so a Restart= respawn comes up frozen (fail closed).
@@ -1800,33 +1872,96 @@ fn wait_child(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
     }
 }
 
-/// A record whose target is gone: its unit's cgroup was removed or recreated (stopped or
-/// restarted), or, in pid mode, every held process (the primary and any absorbed sibling)
-/// exited. In pid mode this also prunes the exited siblings and, if the primary itself is
-/// gone while a sibling lives on, promotes that sibling to primary so a verdict still lands.
-fn stale<P: Pidfds>(cfg: &Config, pidfds: &P, h: &mut Held<P::Handle>) -> bool {
+/// ESRCH ("no such process"). The real pidfd probe (Linux-only — the only platform with a real
+/// `SysPidfds`) surfaces it through `io::Error::last_os_error()` once the target has exited, so a
+/// pid that is POSITIVELY gone is told apart from a merely transient probe failure by its errno,
+/// never by `is_err()` alone. On non-Linux (tests with the fake pidfd) the same value stands in.
+#[cfg(target_os = "linux")]
+const ESRCH: i32 = libc::ESRCH;
+#[cfg(not(target_os = "linux"))]
+const ESRCH: i32 = 3;
+
+/// Three-valued liveness. `Gone` is POSITIVE evidence the target is gone or no longer the same
+/// (ESRCH on a pid probe; the cgroup removed or now holding a different inode). `Uncertain` is
+/// any other, transient failure (EPERM/EINTR/EIO/EMFILE, an unreadable /proc or cgroup): the
+/// target may well still be held, so the record is KEPT and retried — never thawed, pruned or
+/// signalled on it. `Present` is positive evidence it is still the target we hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Live {
+    Present,
+    Gone,
+    Uncertain,
+}
+
+/// Liveness of one held pid, from a signal-0 probe through its pidfd (which pins the pid, so
+/// this can never land on a recycled one). ESRCH means it exited; any other error is transient.
+fn probe_live<P: Pidfds>(pidfds: &P, fd: &P::Handle) -> Live {
+    match pidfds.send(fd, Signal::Probe) {
+        Ok(()) => Live::Present,
+        Err(e) if e.raw_os_error() == Some(ESRCH) => Live::Gone,
+        Err(_) => Live::Uncertain,
+    }
+}
+
+/// Liveness of a held unit's cgroup. `Present` only when it is the exact cgroup we froze (same
+/// inode); `Gone` when it was removed (stopped) or replaced (restarted — a different inode);
+/// `Uncertain` when the inode could not be read for a transient reason (keep it and retry,
+/// rather than mistake a flaky read for a vanished unit).
+fn unit_live(cgroup_root: &Path, unit: &str, want_ino: Option<u64>) -> Live {
+    match cgroup_ino_of(cgroup_root, unit) {
+        Ok(ino) if Some(ino) == want_ino => Live::Present,
+        Ok(_) => Live::Gone,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Live::Gone,
+        Err(_) => Live::Uncertain,
+    }
+}
+
+/// Liveness of a record's target. A unit is judged by its cgroup inode; a pid-mode hold by a
+/// probe of every held pid, after [`prune_dead`] has dropped the ones POSITIVELY gone and (if
+/// the primary itself is positively gone) promoted a survivor into the primary slot. `Gone`
+/// only once every held pid is positively gone; `Uncertain` if any surviving pid's probe failed
+/// transiently — so one flaky probe never strands the rest, and nothing is thawed or pruned.
+fn liveness<P: Pidfds>(cfg: &Config, pidfds: &P, h: &mut Held<P::Handle>) -> Live {
     match &h.target.unit {
-        Some(unit) => cgroup_ino_of(&cfg.cgroup_root, unit).ok() != h.cgroup_ino,
+        Some(unit) => unit_live(&cfg.cgroup_root, unit, h.cgroup_ino),
         None => {
             prune_dead(pidfds, h);
-            h.fd.is_none() && h.extra.is_empty()
+            // Re-probe what remains. `prune_dead` dropped the positively-gone ones, but a pid can
+            // still turn Gone in the window between its passes — count present / uncertain, ignore
+            // Gone, so an all-gone (or empty) set is Gone and a single flaky probe is Uncertain.
+            let (mut present, mut uncertain) = (false, false);
+            for fd in h.fd.iter().chain(h.extra.iter().map(|(_, fd)| fd)) {
+                match probe_live(pidfds, fd) {
+                    Live::Present => present = true,
+                    Live::Uncertain => uncertain = true,
+                    Live::Gone => {}
+                }
+            }
+            if uncertain {
+                Live::Uncertain
+            } else if present {
+                Live::Present
+            } else {
+                Live::Gone
+            }
         }
     }
 }
 
-/// Pid mode only: drops the siblings whose process has exited and, when the primary is gone
-/// but a sibling survives, moves that sibling into the primary slot so the single-target
-/// verdict paths keep working. A unit hold is left untouched (its cgroup, not a pidfd, is
-/// what proves liveness).
+/// Pid mode only: drops the siblings whose process is POSITIVELY gone (ESRCH) and, when the
+/// primary is positively gone (or already absent) but a sibling survives, moves that sibling
+/// into the primary slot so the single-target verdict paths keep working. A sibling (or the
+/// primary) whose probe failed transiently is KEPT — it may still be stopped, and nothing must
+/// strand it. A unit hold is left untouched (its cgroup, not a pidfd, is what proves liveness).
 fn prune_dead<P: Pidfds>(pidfds: &P, h: &mut Held<P::Handle>) {
     if h.target.unit.is_some() {
         return;
     }
     h.extra
-        .retain(|(_, fd)| pidfds.send(fd, Signal::Probe).is_ok());
+        .retain(|(_, fd)| probe_live(pidfds, fd) != Live::Gone);
     let primary_gone =
         h.fd.as_ref()
-            .is_none_or(|fd| pidfds.send(fd, Signal::Probe).is_err());
+            .is_none_or(|fd| probe_live(pidfds, fd) == Live::Gone);
     if primary_gone {
         if h.extra.is_empty() {
             h.fd = None;
@@ -1880,6 +2015,80 @@ fn start_time(stat: &[u8]) -> Option<u64> {
 
 /// pid-only mode: a core service's comm, running that service's binary or none we can read (as
 /// root, only kernel threads and zombies, which an attacker can't fake). Comm alone is spoofable.
+/// Protection status for the ADOPT path, three-valued. The freeze path (`protected_comm` /
+/// `protected_cgroup`) treats an unreadable /proc as protected — refuse to freeze, the safe side
+/// there. Adoption must NOT drop a live recorded hold on a transient read, so this returns
+/// `Uncertain` on any read failure of the files the check needs (the record stays Pending and
+/// retries) and `Protected` only on positive evidence. The positive-decision bits reuse the same
+/// helpers (`CoreService::runs`, `packaged`, `cgroup_exes`, `cgroup_unit`); keep them in step with
+/// `protected_comm` / `protected_unit`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AdoptProt {
+    Clear,
+    Protected,
+    Uncertain,
+}
+
+fn adopt_protection(cfg: &Config, pid: i32, comm: &[u8]) -> AdoptProt {
+    let proc = cfg.proc_root.join(pid.to_string());
+    // comm-named core service: confirmed only by its binary. An unreadable `exe` is uncertain
+    // (the freeze path treats it as protected; adoption keeps + retries instead of dropping).
+    if let Some(core) = CORE
+        .iter()
+        .find(|c| c.comms.iter().any(|p| comm == p.as_bytes()))
+    {
+        match fs::read_link(proc.join("exe")) {
+            Ok(link) if core.runs(cfg, &proc, &link) => return AdoptProt::Protected,
+            Ok(_) => {}
+            Err(_) => return AdoptProt::Uncertain,
+        }
+    }
+    // cgroup-unit core service (mirrors `protected_cgroup` -> `protected_unit`).
+    let raw = match fs::read(proc.join("cgroup")) {
+        Ok(raw) => raw,
+        Err(_) => return AdoptProt::Uncertain,
+    };
+    let Some(path) = String::from_utf8_lossy(&raw)
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::to_owned)
+    else {
+        return AdoptProt::Clear; // no cgroup v2 path: nothing further to protect against
+    };
+    let Some(unit) = nyren_common::cgroup_unit(&path) else {
+        return AdoptProt::Clear;
+    };
+    let Some(core) = CORE.iter().find(|c| c.names.contains(&base_name(unit))) else {
+        return AdoptProt::Clear;
+    };
+    let mut dir = cfg.cgroup_root.clone();
+    for c in path.split('/').filter(|c| !c.is_empty()) {
+        dir.push(c);
+        if c == unit {
+            break;
+        }
+    }
+    let mut exes = Vec::new();
+    match cgroup_exes(&cfg.proc_root, &dir, &mut exes) {
+        Ok(()) => {}
+        Err(_) => return AdoptProt::Uncertain,
+    }
+    // An EMPTY list is not positive evidence: `cgroup_exes` silently skips a member whose `exe`
+    // read failed, so empty can mean all-skipped (transient) rather than genuinely no processes.
+    // Keep + retry rather than Drop a live hold (the freeze path treats empty as protected — its
+    // safe side; adoption's safe side is to not drop).
+    if exes.is_empty() {
+        return AdoptProt::Uncertain;
+    }
+    // Protected if it runs the core binary or the unit file is packaged — the same positive test
+    // as `protected_unit`, just without folding a read error into it.
+    if exes.iter().any(|(p, l)| core.runs(cfg, p, l)) || packaged(cfg, unit) {
+        AdoptProt::Protected
+    } else {
+        AdoptProt::Clear
+    }
+}
+
 fn protected_comm(cfg: &Config, pid: i32, comm: &[u8]) -> bool {
     let proc = cfg.proc_root.join(pid.to_string());
     CORE.iter()

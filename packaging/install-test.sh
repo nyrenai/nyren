@@ -180,6 +180,11 @@ echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet lsm=lockdown,capability,selinux"' >> /et
 fresh
 run -- --self-protect
 check "--self-protect with an lsm= staged in /etc/default/grub: fails, names it, writes nothing" '[ "$code" = 1 ] && grep -q "/etc/default/grub already sets lsm=" <<< "$out" && nothing_written'
+cp /etc/default/grub.keep /etc/default/grub
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet lsm=lockdown,capability,selinux,bpf"' >> /etc/default/grub
+fresh
+run -- --self-protect
+check "--self-protect with a staged lsm= that already has bpf: installs, enforces, leaves grub alone" '[ "$code" = 0 ] && [ ! -e /etc/default/grub.d/99-nyren-lsm.cfg ] && ! grep -q "^update-grub" "$log" && grep -q -- "--enforce" /etc/nyren/nyrend.env'
 mv /etc/default/grub.keep /etc/default/grub
 mkdir -p /etc/default/grub.d
 echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=old,bpf"' > /etc/default/grub.d/99-nyren-lsm.cfg

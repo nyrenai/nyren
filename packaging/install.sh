@@ -16,7 +16,11 @@
 # Set NYREN_NO_START=1 to enable the unit without starting it (image builds).
 set -euo pipefail
 
-[ "$(id -u)" = 0 ] || exec sudo NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@"
+# --check only reads, so it runs as the caller.
+case " $* " in
+  *" --check "*) ;;
+  *) [ "$(id -u)" = 0 ] || exec sudo NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@" ;;
+esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "install.sh: $*" >&2; exit 1; }

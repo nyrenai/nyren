@@ -29,6 +29,7 @@ check_only=
 preflight=1
 while [ $# -gt 0 ]; do
   case "$1" in
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
     --profile) [ $# -ge 2 ] || die "--profile needs a name"; profile=$2; profile_given=1; shift 2 ;;
     --self-protect) self_protect=1; shift ;;
     --check) check_only=1; shift ;;

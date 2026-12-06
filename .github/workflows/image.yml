@@ -39,6 +39,9 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG does not match workspace version $version"; exit 1; }
+          # Before v0.1.4, image.sh let install.sh pick the boat profile inside the build's chroot.
+          grep -q -- '--profile strict' packaging/image.sh || {
+            echo "::error::$TAG builds the image without --profile strict; publish from v0.1.4 or later"; exit 1; }
 
       - name: Build image
         run: packaging/image.sh

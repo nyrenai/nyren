@@ -99,12 +99,15 @@ jobs:
             src=release && mkdir -p release
             for f in SHA256SUMS latest.json "$file"; do get "$dir/$TAG/$f" "release/$f"; done
             (cd release && sha256sum -c SHA256SUMS)
+            built=$(jq -r .git_sha release/latest.json)
+            [ "$built" = "$(git rev-parse HEAD)" ] || {
+              echo "::error::$dir/$TAG/ was built from $built, but $TAG is now $(git rev-parse HEAD)"; exit 1; }
           else
             jq --arg tag "$TAG" --arg path "$dir/$TAG/$file" '. + {tag: $tag, path: $path}' latest.json > latest.json.new
             mv latest.json.new latest.json
             for f in SHA256SUMS "$file"; do
               if exists "$dir/$TAG/$f"; then
-                echo "::error::$dir/$TAG/$f is left from an unfinished run; delete $dir/$TAG/ and dispatch again"; exit 1
+                echo "::error::$dir/$TAG/$f is left from an unfinished run and may already be cached under that URL; publish the image from a new tag"; exit 1
               fi
             done
           fi

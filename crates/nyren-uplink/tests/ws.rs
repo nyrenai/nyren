@@ -362,6 +362,9 @@ async fn the_status_file_follows_refused_then_accepted() {
             }
         }
     };
+    refuse(&l, &pki, 503, "x").await;
+    let s = timeout(WAIT, read("failed")).await.unwrap();
+    assert!(s.contains(" failed 503 HTTP 503: "), "{s}");
     refuse(&l, &pki, 401, "unknown licence key").await;
     let s = timeout(WAIT, read("refused")).await.unwrap();
     let pid = std::process::id().to_string();

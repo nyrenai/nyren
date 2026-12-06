@@ -600,8 +600,10 @@ const REPEAT_EVERY: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Link {
     Accepted,
+    /// 401, 403, 409 and other answers about this machine or its key.
     Refused(u16),
-    Failed,
+    /// No answer, or a passing one (429, 5xx): the daemon retries. The status, if any.
+    Failed(u16),
 }
 
 /// The journal lines and the status file for the connect loop.
@@ -678,7 +680,11 @@ impl Report {
 
     fn failed(&mut self, e: &io::Error) {
         let refused = e.get_ref().and_then(|e| e.downcast_ref::<Refused>()).copied();
-        let link = refused.map_or(Link::Failed, |r| Link::Refused(r.status));
+        let link = match refused {
+            Some(r) if r.status == 429 || r.status >= 500 => Link::Failed(r.status),
+            Some(r) => Link::Refused(r.status),
+            None => Link::Failed(0),
+        };
         let fresh = self.failure_kind.as_ref() != Some(&link);
         if let Some(n) = self.failure.due(fresh) {
             match refused {
@@ -705,7 +711,7 @@ impl Report {
         let (state, status) = match link {
             Link::Accepted => ("accepted", 0),
             Link::Refused(s) => ("refused", s),
-            Link::Failed => ("failed", 0),
+            Link::Failed(s) => ("failed", s),
         };
         let line = format!("{} {state} {status} {why}\n", std::process::id());
         match write_status(path, &line) {
@@ -730,7 +736,7 @@ fn write_status(path: &std::path::Path, line: &str) -> io::Result<()> {
         b.mode(0o755);
         b.create(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);

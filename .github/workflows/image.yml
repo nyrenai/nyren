@@ -71,6 +71,7 @@ jobs:
           endpoint="https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com"
           bucket=nyren-mirror
           dir=ubuntu/24.04
+          mirror=https://mirror.nyren.ai/$dir
           file=nyren-ubuntu-24.04-amd64.qcow2
           put() { aws --endpoint-url "$endpoint" s3 cp --only-show-errors "$1" "s3://$bucket/$2" --content-type "$3" ${4:+--cache-control "$4"}; }
           get() { aws --endpoint-url "$endpoint" s3 cp --only-show-errors "s3://$bucket/$1" "$2"; }
@@ -81,56 +82,68 @@ jobs:
             if grep -qE '\(404\)|Not Found' <<<"$out"; then return 1; fi
             echo "::error::head-object $1: $out"; exit 1
           }
+          # Download a copy through the public mirror and compare it with the files in $2
+          # (only its image and checksum with a third argument).
+          check_public() {
+            rm -rf public && mkdir public
+            for f in SHA256SUMS latest.json "$file"; do curl -fsS --retry 5 --retry-all-errors -o "public/$f" "$1/$f"; done
+            cmp public/SHA256SUMS "$2/SHA256SUMS"
+            [ -n "${3:-}" ] || cmp public/latest.json "$2/latest.json"
+            (cd public && sha256sum -c SHA256SUMS)
+          }
 
-          jq --arg tag "$TAG" --arg path "$dir/$TAG/$file" '. + {tag: $tag, path: $path}' latest.json > latest.json.new
-          mv latest.json.new latest.json
-          cat SHA256SUMS latest.json
-
-          # latest.json is the last file of a release's copy: once it is there, the copy is complete and never rewritten.
+          # The tag's copy is written once; latest.json goes last, so it marks a complete copy.
+          src=.
           if exists "$dir/$TAG/latest.json"; then
-            echo "::error::$dir/$TAG/ is already published; release a new tag instead"; exit 1
+            echo "$dir/$TAG/ is complete: making it current again from its own files"
+            src=release && mkdir -p release
+            for f in SHA256SUMS latest.json "$file"; do get "$dir/$TAG/$f" "release/$f"; done
+            (cd release && sha256sum -c SHA256SUMS)
+          else
+            jq --arg tag "$TAG" --arg path "$dir/$TAG/$file" '. + {tag: $tag, path: $path}' latest.json > latest.json.new
+            mv latest.json.new latest.json
+            for f in SHA256SUMS "$file"; do
+              if exists "$dir/$TAG/$f"; then
+                echo "::error::$dir/$TAG/$f is left from an unfinished run; delete $dir/$TAG/ and dispatch again"; exit 1
+              fi
+            done
           fi
+          new=$(cut -d' ' -f1 "$src/SHA256SUMS")
+          cat "$src/SHA256SUMS" "$src/latest.json"
 
           # Keep the current image under the sha256 of its bytes before anything is replaced.
           if exists "$dir/$file"; then
-            mkdir -p previous
+            rm -rf previous && mkdir previous
             get "$dir/$file" "previous/$file"
             (cd previous && sha256sum "$file" > SHA256SUMS)
             old=$(cut -d' ' -f1 previous/SHA256SUMS)
-            if exists "$dir/latest.json"; then get "$dir/latest.json" previous/latest.json; fi
-            if ! exists "$dir/archive/$old/$file"; then
-              put previous/SHA256SUMS "$dir/archive/$old/SHA256SUMS" text/plain
-              [ ! -f previous/latest.json ] || put previous/latest.json "$dir/archive/$old/latest.json" application/json
-              put "previous/$file" "$dir/archive/$old/$file" application/octet-stream
+            if [ "$old" != "$new" ]; then
+              if exists "$dir/latest.json"; then get "$dir/latest.json" previous/current.json; fi
+              if [ -f previous/current.json ] && jq -e --arg h "$old" '.sha256 == $h' previous/current.json >/dev/null; then
+                cp previous/current.json previous/latest.json
+              else
+                jq -n --arg h "$old" --arg f "$file" --argjson s "$(stat -c %s "previous/$file")" '{file: $f, sha256: $h, size: $s}' > previous/latest.json
+              fi
+              jq --arg p "$dir/archive/$old/$file" '. + {path: $p}' previous/latest.json > previous/l && mv previous/l previous/latest.json
+              if ! exists "$dir/archive/$old/latest.json"; then
+                put previous/SHA256SUMS "$dir/archive/$old/SHA256SUMS" text/plain
+                put "previous/$file" "$dir/archive/$old/$file" application/octet-stream
+                put previous/latest.json "$dir/archive/$old/latest.json" application/json
+              fi
+              check_public "$mirror/archive/$old" previous image-only
+              echo "previous image kept at $dir/archive/$old/"
             fi
-            echo "previous image kept at $dir/archive/$old/"
           fi
 
-          # This release's own copy.
-          put SHA256SUMS "$dir/$TAG/SHA256SUMS" text/plain
-          put "$file" "$dir/$TAG/$file" application/octet-stream
-          put latest.json "$dir/$TAG/latest.json" application/json
+          if [ "$src" = . ]; then
+            put SHA256SUMS "$dir/$TAG/SHA256SUMS" text/plain
+            put "$file" "$dir/$TAG/$file" application/octet-stream
+            put latest.json "$dir/$TAG/latest.json" application/json
+          fi
+          check_public "$mirror/$TAG" "$src"
 
           # Switch the current keys: the image, then its checksum, latest.json last.
-          put "$file" "$dir/$file" application/octet-stream no-cache
-          put SHA256SUMS "$dir/SHA256SUMS" text/plain no-cache
-          put latest.json "$dir/latest.json" application/json no-cache
-
-      - name: Check the mirror
-        if: inputs.publish
-        env:
-          TAG: ${{ inputs.tag }}
-        working-directory: dist/image
-        run: |
-          base=https://mirror.nyren.ai/ubuntu/24.04
-          file=nyren-ubuntu-24.04-amd64.qcow2
-          mkdir -p check/current check/tag
-          for d in current tag; do
-            p=$base; [ "$d" = current ] || p=$base/$TAG
-            for f in SHA256SUMS latest.json "$file"; do
-              curl -fsS --retry 5 --retry-all-errors -o "check/$d/$f" "$p/$f"
-            done
-            cmp check/$d/SHA256SUMS SHA256SUMS
-            cmp check/$d/latest.json latest.json
-            (cd check/$d && sha256sum -c ../../SHA256SUMS)
-          done
+          put "$src/$file" "$dir/$file" application/octet-stream no-cache
+          put "$src/SHA256SUMS" "$dir/SHA256SUMS" text/plain no-cache
+          put "$src/latest.json" "$dir/latest.json" application/json no-cache
+          check_public "$mirror" "$src"

@@ -407,6 +407,223 @@ struct Held<H> {
     extra: Vec<(Target, H)>,
 }
 
+/// The start time of `pid` from `<proc_root>/<pid>/stat`, if readable. Shared identity primitive.
+fn proc_start(proc_root: &Path, pid: i32) -> Option<u64> {
+    fs::read(proc_root.join(pid.to_string()).join("stat"))
+        .ok()
+        .and_then(|s| start_time(&s))
+}
+
+/// A pre-verdict hold: a candidate SIGSTOP'd while the model judges it. The pidfd pins the
+/// process, so a later SIGCONT can never land on a recycled pid. `start` is the identity we
+/// stopped; `at` bounds how long it may stay held; `expire_now` forces expiry on the next tick
+/// regardless of `at` (for a deferred recycled release).
+struct PreHold<H> {
+    fd: H,
+    start: Option<u64>,
+    at: Instant,
+    expire_now: bool,
+}
+
+/// Outcome of a pre-verdict hold request, so the caller can report a candidate it could not hold
+/// (the model still judges it; it is never silently un-tracked, and never signalled by bare pid).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PreHoldResult {
+    /// SIGSTOP sent via a pidfd; the candidate is held until a verdict or expiry.
+    Held,
+    /// Already held under a live pre-verdict hold (same process); deadline refreshed.
+    Already,
+    /// Not held: the pre-verdict hold cap is reached. Judge without holding, report.
+    AtCap,
+    /// Not held: `pidfd_open` failed (process gone, or fd limit). No bare-pid fallback signal.
+    NoHandle,
+    /// The pid was recycled before the stop: a DIFFERENT process than the one flagged was stopped.
+    /// It is recorded under its own identity; the caller releases it AT ONCE through the gate
+    /// (resumed immediately unless an incident holds that identity).
+    Recycled,
+}
+
+/// Result of releasing a pre-verdict hold.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Release {
+    /// No hold for this pid matched the caller's identity; nothing done.
+    Absent,
+    /// The hold was removed without a SIGCONT (resume not allowed, or the pid was recycled).
+    Dropped,
+    /// The hold was removed and SIGCONT sent through its pidfd.
+    Resumed,
+}
+
+/// Upper bound on concurrent pre-verdict holds, so the pidfds they pin can never grow without
+/// limit. At the cap a new candidate is judged WITHOUT a hold (reported), never held without a
+/// pidfd.
+const MAX_PREVERDICT: usize = 4096;
+
+/// The pre-verdict hold store: the ONE place a candidate is SIGSTOP'd / SIGCONT'd before a
+/// verdict. It owns its pidfds and is meant to live behind its OWN lock, independent of the
+/// executor's lock, so the hot hold/expiry path never waits behind a verdict's `systemctl` call.
+///
+/// It NEVER consults the executor: the caller passes `resume_allowed` (whether an incident already
+/// holds the pid), computed under the executor lock. So the only lock order is
+/// executor-lock-then-preverdict-lock — this type cannot reach the executor, which makes the
+/// reverse order structurally impossible.
+pub struct Preverdict<P: Pidfds = SysPidfds> {
+    pidfds: P,
+    proc_root: PathBuf,
+    holds: HashMap<i32, PreHold<P::Handle>>,
+}
+
+impl Preverdict {
+    pub fn new(proc_root: PathBuf) -> Self {
+        Self::with_pidfds(proc_root, SysPidfds)
+    }
+}
+
+impl<P: Pidfds> Preverdict<P> {
+    pub fn with_pidfds(proc_root: PathBuf, pidfds: P) -> Self {
+        Self {
+            pidfds,
+            proc_root,
+            holds: HashMap::new(),
+        }
+    }
+
+    fn start_of(&self, pid: i32) -> Option<u64> {
+        proc_start(&self.proc_root, pid)
+    }
+
+    /// Hot path (once per candidate). Open a pidfd, SIGSTOP THROUGH it (as early as a bare-pid
+    /// stop, and never resumable on a recycled pid), then read the start under the pin and record
+    /// it as this hold's identity. A stale same-pid entry (a different process now) is dropped and
+    /// replaced; a genuine duplicate (the SAME live process) re-asserts the stop and refreshes the
+    /// deadline. At the cap or if `pidfd_open`/`SIGSTOP` fails, not held (the caller reports it;
+    /// the model still judges it) — never a bare-pid stop, never a hold without a pidfd.
+    ///
+    /// If the pid was recycled between flagging and here (observed start != `expect_start`), the
+    /// innocent reuser is stopped and RECORDED under its OWN observed identity, and `Recycled` is
+    /// returned so the caller releases it AT ONCE through the gate (`release_self`) — resumed
+    /// immediately if no incident holds that identity, and never while one does. The owner itself
+    /// sends NO ungated SIGCONT to "undo" the stop: that could resume a process an incident or an
+    /// operator had already stopped, bypassing the one resume gate.
+    pub fn hold(&mut self, pid: i32, expect_start: Option<u64>) -> PreHoldResult {
+        if self.holds.contains_key(&pid) {
+            let recorded = self.holds[&pid].start;
+            if recorded.is_some() && recorded == self.start_of(pid) {
+                // The held process is still alive. Re-assert the stop and refresh the deadline
+                // ONLY if this candidate is PROVABLY that same process — its known start equals
+                // the recorded one. An unknown-start candidate (expect None) or a stale candidate
+                // for a process that merely reused this pid must not disturb the live hold; report
+                // it held and do nothing to it.
+                if expect_start.is_some() && expect_start == recorded {
+                    let _ = self.pidfds.send(&self.holds[&pid].fd, Signal::Stop);
+                    let h = self.holds.get_mut(&pid).unwrap();
+                    h.at = Instant::now();
+                    // A fresh, legitimate hold of this process: clear any pending early-expiry flag
+                    // (e.g. left by a deferred recycled release), so the refreshed deadline holds
+                    // and the candidate is not resumed mid-judgement.
+                    h.expire_now = false;
+                }
+                return PreHoldResult::Already;
+            }
+            // Stale: the process we stopped is gone and this pid is someone else now. Forget it
+            // (dropping the fd closes it; it pinned the old, now-dead process).
+            self.holds.remove(&pid);
+        }
+        if self.holds.len() >= MAX_PREVERDICT {
+            return PreHoldResult::AtCap;
+        }
+        let Ok(fd) = self.pidfds.open(pid) else {
+            return PreHoldResult::NoHandle;
+        };
+        if self.pidfds.send(&fd, Signal::Stop).is_err() {
+            return PreHoldResult::NoHandle;
+        }
+        let start = self.start_of(pid);
+        self.holds.insert(
+            pid,
+            PreHold {
+                fd,
+                start,
+                at: Instant::now(),
+                expire_now: false,
+            },
+        );
+        // Recycled: we stopped a process that is not the flagged one. It IS recorded (so the gated
+        // release can resume it through the pidfd); the caller releases it at once.
+        match (expect_start, start) {
+            (Some(exp), Some(got)) if exp != got => PreHoldResult::Recycled,
+            _ => PreHoldResult::Held,
+        }
+    }
+
+    /// Ends the hold for `pid` IF it is the one the caller made: the recorded start is KNOWN and
+    /// EQUALS `expect_start`. A hold whose start is unknown (`None`) — or a verdict with an unknown
+    /// `expect_start` — never matches here, so a late verdict can never release a reused pid's
+    /// hold even when both starts failed to read; such holds are resumed only by expiry/shutdown
+    /// (`release_self`), by their own identity. Used by the verdict paths.
+    pub fn release(
+        &mut self,
+        pid: i32,
+        expect_start: Option<u64>,
+        resume_allowed: bool,
+    ) -> Release {
+        match self.holds.get(&pid) {
+            Some(h) if h.start.is_some() && h.start == expect_start => {
+                self.resume_entry(pid, resume_allowed)
+            }
+            _ => Release::Absent,
+        }
+    }
+
+    /// Ends the hold for `pid` by its OWN identity, regardless of any candidate — for expiry and
+    /// shutdown, which resume whatever hold stands on the pid (gated by `resume_allowed`).
+    pub fn release_self(&mut self, pid: i32, resume_allowed: bool) -> Release {
+        if self.holds.contains_key(&pid) {
+            self.resume_entry(pid, resume_allowed)
+        } else {
+            Release::Absent
+        }
+    }
+
+    /// Removes the hold and, when `resume_allowed` AND it is still the same live process, SIGCONTs
+    /// through the stored pidfd (identity-safe). `Resumed` only when a SIGCONT was actually
+    /// delivered, so counts never overstate resumes. Dropping the handle closes the pidfd.
+    fn resume_entry(&mut self, pid: i32, resume_allowed: bool) -> Release {
+        let hold = self.holds.remove(&pid).unwrap();
+        let same = hold.start.is_none_or(|s| self.start_of(pid) == Some(s));
+        if resume_allowed && same && self.pidfds.send(&hold.fd, Signal::Cont).is_ok() {
+            Release::Resumed
+        } else {
+            Release::Dropped
+        }
+    }
+
+    /// Pids whose hold is older than `limit` (peek only; the caller gates each against the
+    /// executor, then calls [`Preverdict::release`]).
+    pub fn expired(&self, limit: Duration, now: Instant) -> Vec<i32> {
+        self.holds
+            .iter()
+            .filter(|(_, h)| h.expire_now || now.saturating_duration_since(h.at) >= limit)
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+
+    /// Every held pid (peek), for shutdown.
+    pub fn pids(&self) -> Vec<i32> {
+        self.holds.keys().copied().collect()
+    }
+
+    /// Flags the hold for `pid` so [`Preverdict::expired`] returns it on the very next tick,
+    /// regardless of the configured hold window. Used when an at-once gated release could not run
+    /// (the executor was busy): the hold (e.g. a recycled innocent) is then resumed by expiry as
+    /// soon as the executor frees, instead of waiting out the full window.
+    pub fn mark_expireable(&mut self, pid: i32) {
+        if let Some(h) = self.holds.get_mut(&pid) {
+            h.expire_now = true;
+        }
+    }
+}
+
 /// The executor: everything currently frozen, keyed by incident id.
 pub struct Contain<P: Pidfds = SysPidfds> {
     cfg: Config,
@@ -427,6 +644,24 @@ impl<P: Pidfds> Contain<P> {
             pidfds,
             held: HashMap::new(),
         }
+    }
+
+    /// Whether an executor incident holds `pid` on its own pid (a pid-mode SIGSTOP), as the same
+    /// live process. Unit holds (a frozen cgroup) are excluded: there the freeze is the
+    /// containment and a member's pre-verdict stop must still be lifted. The single resume gate.
+    pub fn holds_pid(&self, pid: i32) -> bool {
+        let same = |start: Option<u64>| {
+            start.is_none_or(|want| proc_start(&self.cfg.proc_root, pid) == Some(want))
+        };
+        self.held
+            .values()
+            .filter(|h| h.cgroup_ino.is_none())
+            .any(|h| {
+                (h.target.pid == Some(pid) && same(h.target.start))
+                    || h.extra
+                        .iter()
+                        .any(|(e, _)| e.pid == Some(pid) && same(e.start))
+            })
     }
 
     /// SLM path ONLY: freezes `target` and holds it under `incident_id`. Never wire this
@@ -1210,6 +1445,24 @@ fn write_knob(path: &Path, value: &[u8]) -> io::Result<()> {
         .write(true)
         .open(path)?
         .write_all(value)
+}
+
+/// Tamper re-assert primitives, owner-side: the only place OUTSIDE a held incident that writes a
+/// freezer knob or re-stops a pid, so every freeze/signal in the workspace stays in this module.
+/// The pipeline detects the tamper and calls these; the cgroup inode pinning is a later change.
+pub fn reassert_freeze(dir: &Path) -> io::Result<()> {
+    write_knob(&dir.join("cgroup.freeze"), b"1")
+}
+
+pub fn reassert_move(dir: &Path, pid: i32) -> io::Result<()> {
+    write_knob(&dir.join("cgroup.procs"), pid.to_string().as_bytes())
+}
+
+pub fn reassert_stop(pid: i32) -> io::Result<()> {
+    let pidfds = SysPidfds;
+    // Open a pidfd first, then stop THROUGH it — never a bare-pid kill, same as every other stop.
+    let fd = pidfds.open(pid)?;
+    pidfds.send(&fd, Signal::Stop)
 }
 
 /// Hostile text for a message: truncated by chars, then quoted with Rust's escaping, which

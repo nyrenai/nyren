@@ -2148,3 +2148,182 @@ fn hostile_text_is_truncated_and_quoted() {
         assert!(!r.contains('\n') && r.chars().count() < 150, "{r:?}");
     }
 }
+
+// --- pre-verdict holds (the owner's hot path), behind their own lock ---
+
+/// A temp proc root + a `Preverdict<Fake>` sharing the fake's log and dead set.
+fn pv() -> (PathBuf, Preverdict<Fake>, Log, Rc<RefCell<HashSet<i32>>>) {
+    let exe = std::env::current_exe().unwrap();
+    let root = exe.parent().unwrap().join(format!(
+        "pv-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(root.join("proc")).unwrap();
+    let fake = Fake::default();
+    let (log, dead) = (Rc::clone(&fake.log), Rc::clone(&fake.dead));
+    let pv = Preverdict::with_pidfds(root.join("proc"), fake);
+    (root, pv, log, dead)
+}
+
+/// A fake /proc/<pid>/stat with start time `start` (field 22).
+fn pv_stat(root: &Path, pid: i32, start: u64) {
+    let dir = root.join("proc").join(pid.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("stat"),
+        format!("{pid} (a) b) c) T 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn preverdict_hold_opens_stops_and_records() {
+    let (root, mut pv, log, _dead) = pv();
+    pv_stat(&root, 500, 1000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Held);
+    assert_eq!(*log.borrow(), vec![Ev::Open(500), Ev::Sig(500, Stop)]);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_recycled_pid_is_recorded_not_undone_and_released_by_the_gate() {
+    // The flagged process A (start 1000) exited and the pid is now B (start 2000): B is stopped
+    // and RECORDED (NOT an ungated SIGCONT undo), and `Recycled` is returned. The caller releases
+    // it at once via the gate: resumed when no incident holds it, left stopped when one does.
+    let (root, mut pv, log, _dead) = pv();
+    pv_stat(&root, 500, 2000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Recycled);
+    assert_eq!(*log.borrow(), vec![Ev::Open(500), Ev::Sig(500, Stop)]); // stopped, NOT undone
+    log.borrow_mut().clear();
+    // Gated release when an incident holds the identity: no SIGCONT (left stopped).
+    // (resume_allowed=false models the gate refusing.)
+    // Here we model the common case: no incident holds it, so it is resumed at once.
+    assert_eq!(pv.release_self(500, true), Release::Resumed);
+    assert_eq!(*log.borrow(), vec![Ev::Sig(500, Cont), Ev::Close(500)]);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_a_late_verdict_cannot_release_a_reused_pids_hold() {
+    // A's hold is replaced by B's on the reused pid; A's late verdict (expect A's start) must NOT
+    // release B's hold.
+    let (root, mut pv, _log, _dead) = pv();
+    pv_stat(&root, 500, 2000);
+    assert_eq!(pv.hold(500, Some(2000)), PreHoldResult::Held);
+    assert_eq!(pv.release(500, Some(1000), true), Release::Absent); // A's start != B's
+    assert_eq!(pv.release(500, Some(2000), true), Release::Resumed); // B's own identity
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_release_only_the_matching_candidate_resumes() {
+    let (root, mut pv, log, _dead) = pv();
+    pv_stat(&root, 500, 1000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Held);
+    log.borrow_mut().clear();
+    // A different candidate's start must NOT release this hold (a reused pid / stale verdict).
+    assert_eq!(pv.release(500, Some(9999), true), Release::Absent);
+    assert!(
+        log.borrow().is_empty(),
+        "nothing signalled: {:?}",
+        log.borrow()
+    );
+    // The real candidate resumes it (SIGCONT via the pidfd, then the fd closes).
+    assert_eq!(pv.release(500, Some(1000), true), Release::Resumed);
+    assert_eq!(*log.borrow(), vec![Ev::Sig(500, Cont), Ev::Close(500)]);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_none_expect_does_not_wildcard_a_known_identity() {
+    // A verdict whose candidate start is unknown (None) must NOT release a hold recorded with a
+    // known start — otherwise it could resume a reused pid's fresh hold. Expiry (release_self)
+    // still resumes by the hold's own identity.
+    let (root, mut pv, log, _dead) = pv();
+    pv_stat(&root, 500, 1000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Held);
+    log.borrow_mut().clear();
+    assert_eq!(pv.release(500, None, true), Release::Absent);
+    assert!(log.borrow().is_empty());
+    // Expiry/shutdown releases it by its own identity.
+    assert_eq!(pv.release_self(500, true), Release::Resumed);
+    assert_eq!(*log.borrow(), vec![Ev::Sig(500, Cont), Ev::Close(500)]);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_release_not_allowed_drops_without_signal() {
+    // resume_allowed=false (an incident holds the pid): the hold is dropped, never SIGCONT'd.
+    let (root, mut pv, log, _dead) = pv();
+    pv_stat(&root, 500, 1000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Held);
+    log.borrow_mut().clear();
+    assert_eq!(pv.release_self(500, false), Release::Dropped);
+    assert_eq!(*log.borrow(), vec![Ev::Close(500)]); // closed, no SIGCONT
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_duplicate_reasserts_stop_but_stale_entry_is_replaced() {
+    let (root, mut pv, log, _dead) = pv();
+    pv_stat(&root, 500, 1000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Held);
+    log.borrow_mut().clear();
+    // Same live process again, PROVABLY so (expect matches): a genuine duplicate re-asserts the
+    // stop (in case it was resumed externally) and refreshes the deadline — no new pidfd.
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Already);
+    assert_eq!(*log.borrow(), vec![Ev::Sig(500, Stop)]);
+    log.borrow_mut().clear();
+    // An unknown-start candidate (expect None) on the same pid must NOT re-assert/refresh the
+    // live hold (it can't prove it is that process): Already, but nothing signalled.
+    assert_eq!(pv.hold(500, None), PreHoldResult::Already);
+    assert!(
+        log.borrow().is_empty(),
+        "no re-stop for an unprovable duplicate: {:?}",
+        log.borrow()
+    );
+    // The pid is now a different process (start changed): the stale entry is dropped and the new
+    // one is held fresh (a new pidfd).
+    pv_stat(&root, 500, 2000);
+    assert_eq!(pv.hold(500, Some(2000)), PreHoldResult::Held);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_mark_expireable_forces_next_tick_regardless_of_window() {
+    // A deferred recycled release flags the hold so expiry returns it immediately, even under a
+    // huge hold window and on a freshly-booted host (no time arithmetic that could no-op).
+    let (root, mut pv, _log, _dead) = pv();
+    pv_stat(&root, 500, 1000);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Held);
+    let huge = Duration::from_secs(172_800);
+    assert!(
+        pv.expired(huge, std::time::Instant::now()).is_empty(),
+        "fresh hold is not yet expired under a 48h window"
+    );
+    pv.mark_expireable(500);
+    assert_eq!(
+        pv.expired(huge, std::time::Instant::now()),
+        vec![500],
+        "a marked hold expires on the next tick regardless of the window"
+    );
+    // A fresh, legitimate hold of the SAME process clears the early-expiry flag, so a re-flagged
+    // process is not resumed mid-judgement by a stale mark.
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::Already);
+    assert!(
+        pv.expired(huge, std::time::Instant::now()).is_empty(),
+        "a provable duplicate re-assert clears the early-expiry flag"
+    );
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn preverdict_no_handle_when_the_process_is_gone() {
+    // `send` fails for a dead pid: not held, no fallback.
+    let (root, mut pv, _log, dead) = pv();
+    pv_stat(&root, 500, 1000);
+    dead.borrow_mut().insert(500);
+    assert_eq!(pv.hold(500, Some(1000)), PreHoldResult::NoHandle);
+    fs::remove_dir_all(&root).ok();
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034 # out, code and default_model are read by the checks through eval
 # Tests of install.sh. It writes to /etc, /usr/local/bin and /var/lib, so it runs only as root in a
-# throwaway container; systemctl, curl, pgrep and update-grub are stubs that log their arguments.
+# throwaway container; systemctl, curl, pgrep, update-grub and systemd-detect-virt are stubs that log their
+# arguments. The preflight reads a fake /sys under $work/sys and a kernel version from NYREN_KERNEL.
 # usage: docker run --rm -e NYREN_INSTALL_TEST=1 -v "$PWD:/src:ro" ubuntu:24.04 bash /src/packaging/install-test.sh
 set -euo pipefail
 
@@ -29,6 +30,13 @@ sed -i "s/^default_model_sha256=.*/default_model_sha256=$stub_sha/" "$pkg/instal
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$stubs/$1"; chmod +x "$stubs/$1"; }
 stub pgrep '[ -n "${STUB_RUNNING:-}" ]'
 stub update-grub 'echo "update-grub $*" >> "$LOG"'
+stub systemd-detect-virt '[ -n "${STUB_CONTAINER:-}" ] || { echo none; exit 1; }; echo "$STUB_CONTAINER"'
+sys=$work/sys
+mkdir -p "$sys/kernel/btf" "$sys/kernel/security"
+echo BTF > "$sys/kernel/btf/vmlinux"
+echo lockdown,capability,landlock,yama,apparmor > "$sys/kernel/security/lsm"
+mkdir -p /etc/default
+[ -e /etc/default/grub ] || touch /etc/default/grub
 stub systemctl '[ "$1 $2" = "cat ascii-agent.service" ] && { [ -n "${STUB_BOAT:-}" ]; exit; }; echo "systemctl $*" >> "$LOG"'
 # curl -fsSL -o <file> <url>: the file gets GGUF and the URL as its content, or an HTML page for a URL with "login".
 stub curl 'echo "curl $*" >> "$LOG"; case "$4" in *login*) echo "<html>" > "$3" ;; *) printf "GGUF%s\n" "$4" > "$3" ;; esac'
@@ -50,7 +58,7 @@ run() {
   shift
   : > "$log"
   code=0
-  out=$(env PATH="$stubs:$PATH" LOG="$log" NYREN_NO_START=1 "${env[@]}" bash "$pkg/install.sh" "$@" 2>&1) || code=$?
+  out=$(env PATH="$stubs:$PATH" LOG="$log" NYREN_NO_START=1 NYREN_SYSFS="$sys" NYREN_KERNEL=6.8.0-49-generic "${env[@]}" bash "$pkg/install.sh" "$@" 2>&1) || code=$?
 }
 
 installed_profile() {
@@ -98,6 +106,94 @@ for args in "--profile" "--licence" "--model-sha256" "--model-sha256 abc" "--bog
   run -- $args
   check "bad arguments ($args): fail, install nothing" '[ "$code" != 0 ] && [ ! -e /usr/local/bin/nyrend ]'
 done
+
+nothing_written() { [ ! -e /usr/local/bin/nyrend ] && [ ! -e /etc/nyren ] && [ ! -e /var/lib/nyren ] && [ ! -e /etc/systemd/system/nyrend.service ] && ! grep -q "^systemctl" "$log"; }
+fresh() { clean; rm -rf /etc/nyren /var/lib/nyren /etc/default/grub.d/99-nyren-lsm.cfg; }
+
+fresh
+run -- --check
+check "--check on a host that can run nyrend: exit 0, says so" '[ "$code" = 0 ] && grep -q "this host can run nyrend" <<< "$out"'
+check "--check writes nothing" 'nothing_written'
+
+mv "$sys/kernel/btf/vmlinux" "$sys/kernel/btf/vmlinux.off"
+fresh
+run --
+check "no BTF: fails and names the file" '[ "$code" = 1 ] && grep -q "kernel/btf/vmlinux is missing" <<< "$out"'
+check "no BTF: writes nothing" 'nothing_written'
+fresh
+run -- --skip-preflight
+check "no BTF with --skip-preflight: installs" '[ "$code" = 0 ] && [ -e /usr/local/bin/nyrend ]'
+fresh
+run -- --check --skip-preflight
+check "--check ignores --skip-preflight: no BTF still fails" '[ "$code" = 1 ] && nothing_written'
+mv "$sys/kernel/btf/vmlinux.off" "$sys/kernel/btf/vmlinux"
+
+for k in 5.4.0-216-generic 4.18.0-553.el8_10.x86_64 garbage; do
+  fresh
+  run NYREN_KERNEL="$k" -- --check
+  check "kernel $k: refused, nothing written" '[ "$code" = 1 ] && grep -q "5.8 or later is needed" <<< "$out" && nothing_written'
+done
+for k in 5.8.0 5.15.0-130-generic 6.1.0-28-amd64 6.12.48+deb13-amd64 6.8.0-1021-aws 7.0.0; do
+  run NYREN_KERNEL="$k" -- --check
+  check "kernel $k: accepted" '[ "$code" = 0 ]'
+done
+
+fresh
+run STUB_CONTAINER=lxc --
+check "container: fails, names it, writes nothing" '[ "$code" = 1 ] && grep -q "this is a container (lxc)" <<< "$out" && nothing_written'
+run STUB_CONTAINER=wsl -- --check
+check "WSL2 is not refused as a container" '[ "$code" = 0 ]'
+
+mv "$sys/kernel/btf/vmlinux" "$sys/kernel/btf/vmlinux.off"
+fresh
+run STUB_CONTAINER=docker NYREN_KERNEL=5.4.0 --
+check "every missing piece is listed at once" '[ "$code" = 1 ] && [ "$(grep -c "^  - " <<< "$out")" = 3 ]'
+mv "$sys/kernel/btf/vmlinux.off" "$sys/kernel/btf/vmlinux"
+
+fresh
+run -- --self-protect
+check "--self-protect: keeps the active LSMs and adds bpf" 'grep -qF "lsm=lockdown,capability,landlock,yama,apparmor,bpf\"" /etc/default/grub.d/99-nyren-lsm.cfg && grep -q "^update-grub" "$log"'
+echo lockdown,capability,yama,selinux,bpf > "$sys/kernel/security/lsm"
+fresh
+run -- --self-protect
+check "--self-protect on SELinux with bpf active: same list, SELinux kept" 'grep -qF "lsm=lockdown,capability,yama,selinux,bpf\"" /etc/default/grub.d/99-nyren-lsm.cfg'
+check "--self-protect: grub line keeps the existing command line" 'grep -qF "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=" /etc/default/grub.d/99-nyren-lsm.cfg'
+mv "$sys/kernel/security/lsm" "$sys/kernel/security/lsm.off"
+fresh
+run -- --self-protect
+check "--self-protect without a readable LSM list: fails, writes nothing" '[ "$code" = 1 ] && grep -q "cannot read the active LSMs" <<< "$out" && nothing_written && [ ! -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
+mv "$sys/kernel/security/lsm.off" "$sys/kernel/security/lsm"
+echo lockdown,capability,landlock,yama,apparmor > "$sys/kernel/security/lsm"
+mkdir -p /boot
+echo "# CONFIG_BPF_LSM is not set" > /boot/config-6.8.0-49-generic
+fresh
+run -- --self-protect
+check "--self-protect on a kernel without the bpf LSM: fails, writes nothing" '[ "$code" = 1 ] && grep -q "built without the bpf LSM" <<< "$out" && nothing_written'
+run -- --check
+check "a kernel without the bpf LSM is fine without --self-protect" '[ "$code" = 0 ]'
+echo CONFIG_BPF_LSM=y > /boot/config-6.8.0-49-generic
+run -- --check --self-protect
+check "--self-protect on a kernel with the bpf LSM: passes" '[ "$code" = 0 ]'
+rm -f /boot/config-6.8.0-49-generic
+cp /etc/default/grub /etc/default/grub.keep
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet lsm=lockdown,capability,selinux"' >> /etc/default/grub
+fresh
+run -- --self-protect
+check "--self-protect with an lsm= staged in /etc/default/grub: fails, names it, writes nothing" '[ "$code" = 1 ] && grep -q "/etc/default/grub already sets lsm=" <<< "$out" && nothing_written'
+mv /etc/default/grub.keep /etc/default/grub
+mkdir -p /etc/default/grub.d
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=old,bpf"' > /etc/default/grub.d/99-nyren-lsm.cfg
+run -- --check --self-protect
+check "--self-protect: its own earlier drop-in does not count as staged" '[ "$code" = 0 ]'
+rm -f /etc/default/grub.d/99-nyren-lsm.cfg
+mv /etc/default/grub /etc/default/grub.off
+fresh
+run -- --self-protect
+check "--self-protect without grub: fails, says what to add, writes nothing" '[ "$code" = 1 ] && grep -q "add '"'"'lsm=lockdown,capability,landlock,yama,apparmor,bpf'"'"' to the kernel command line" <<< "$out" && nothing_written'
+fresh
+run -- --check
+check "no grub without --self-protect: fine" '[ "$code" = 0 ]'
+mv /etc/default/grub.off /etc/default/grub
 
 model_env() { sed -n 's/^NYREN_MODEL=//p' /etc/nyren/nyrend.env; }
 

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Install nyrend on Ubuntu 24.04 and start it. Idempotent.
-# usage: sudo ./install.sh [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
+# usage: sudo ./install.sh [--check] [--skip-preflight] [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
+# Before writing anything it checks that this host can run nyrend (BTF, kernel 5.8 or later, not
+# in a container) and, with --self-protect, that grub can take the LSM list; on a failure it writes
+# nothing and says what is missing. --check runs only those checks. --skip-preflight is for image
+# builds only (packaging/image.sh), where the running kernel is not the target's.
 # --licence (or --license) writes the key to /etc/nyren/licence.env (0600); a re-run without it keeps that file.
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).
@@ -12,7 +16,11 @@
 # Set NYREN_NO_START=1 to enable the unit without starting it (image builds).
 set -euo pipefail
 
-[ "$(id -u)" = 0 ] || exec sudo NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@"
+# --check only reads, so it runs as the caller.
+PATH=$PATH:/usr/sbin:/sbin
+elevate=1
+for arg in "$@"; do [ "$arg" != --check ] || elevate=; done
+[ -z "$elevate" ] || [ "$(id -u)" = 0 ] || exec sudo NYREN_NO_START="${NYREN_NO_START:-}" "$0" "$@"
 
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "install.sh: $*" >&2; exit 1; }
@@ -21,10 +29,15 @@ profile_given=
 self_protect=
 licence=
 model_sha256=
+check_only=
+preflight=1
 while [ $# -gt 0 ]; do
   case "$1" in
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
     --profile) [ $# -ge 2 ] || die "--profile needs a name"; profile=$2; profile_given=1; shift 2 ;;
     --self-protect) self_protect=1; shift ;;
+    --check) check_only=1; shift ;;
+    --skip-preflight) preflight=; shift ;;
     --licence|--license) [ $# -ge 2 ] || die "$1 needs a key"; licence=$2; shift 2 ;;
     --model-sha256) [ $# -ge 2 ] || die "--model-sha256 needs a checksum"; model_sha256=$2; shift 2 ;;
     -?*) die "unknown option $1" ;;
@@ -47,6 +60,60 @@ if [ -z "$profile_given" ] && systemctl cat ascii-agent.service >/dev/null 2>&1;
 fi
 case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
 [ -f "$here/profiles/$profile.toml" ] || die "unknown profile '$profile': $here/profiles/$profile.toml does not exist"
+
+# The eBPF programs need the kernel's BTF and ring buffers (5.8); BPF does not load in a container.
+sysfs=${NYREN_SYSFS:-/sys}
+kernel=${NYREN_KERNEL:-$(uname -r)}
+lsm_list=
+missing=()
+# --check always checks.
+[ -z "$check_only" ] || preflight=1
+if [ -n "$preflight" ]; then
+  [ -r "$sysfs/kernel/btf/vmlinux" ] ||
+    missing+=("$sysfs/kernel/btf/vmlinux is missing: this kernel was built without BTF (CONFIG_DEBUG_INFO_BTF=y)")
+  major=${kernel%%.*}
+  minor=${kernel#*.}
+  minor=${minor%%[!0-9]*}
+  case "$major.$minor" in
+    *[!0-9.]*|.*|*.) missing+=("cannot read the kernel version from '$kernel'; 5.8 or later is needed") ;;
+    *) [ "$major" -gt 5 ] || { [ "$major" = 5 ] && [ "$minor" -ge 8 ]; } ||
+         missing+=("kernel $kernel is too old: 5.8 or later is needed (BPF ring buffers)") ;;
+  esac
+  if command -v systemd-detect-virt >/dev/null; then
+    # WSL2 runs its own kernel, where BPF loads like on a VM.
+    if container=$(systemd-detect-virt --container 2>/dev/null) && [ "$container" != wsl ]; then
+      missing+=("this is a container ($container): nyrend loads eBPF programs into the kernel and runs on the VM or host itself")
+    fi
+  elif [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+    missing+=("this is a container: nyrend loads eBPF programs into the kernel and runs on the VM or host itself")
+  fi
+fi
+if [ -n "$self_protect" ]; then
+  # The bpf LSM joins the LSMs active now, in their order, so none of them is dropped at the reboot.
+  if [ -r "$sysfs/kernel/security/lsm" ] && lsm_list=$(tr -d ' \n' 2>/dev/null < "$sysfs/kernel/security/lsm"); then
+    case ",$lsm_list," in *,bpf,*) ;; *) lsm_list=${lsm_list:+$lsm_list,}bpf ;; esac
+  else
+    missing+=("--self-protect: cannot read the active LSMs from $sysfs/kernel/security/lsm")
+  fi
+  if grep -q '^# CONFIG_BPF_LSM is not set' "${NYREN_BOOT:-/boot}/config-$kernel" 2>/dev/null; then
+    missing+=("--self-protect: kernel $kernel is built without the bpf LSM (CONFIG_BPF_LSM), so it cannot be turned on; install without --self-protect")
+  fi
+  # An lsm= the administrator staged for the next boot is theirs to change.
+  staged=$(grep -lE '^[^#]*lsm=' /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null | grep -v '/99-nyren-lsm\.cfg$' || true)
+  [ -z "$staged" ] ||
+    missing+=("--self-protect: $(echo $staged) already sets lsm= for the next boot; add bpf to that list yourself, then install without --self-protect and add --enforce to NYREND_ARGS in /etc/nyren/nyrend.env")
+  command -v update-grub >/dev/null && [ -f /etc/default/grub ] ||
+    missing+=("--self-protect: no update-grub and /etc/default/grub here; add 'lsm=${lsm_list:-<active LSMs>,bpf}' to the kernel command line your own way, then install without --self-protect and add --enforce to NYREND_ARGS in /etc/nyren/nyrend.env")
+fi
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "install.sh: this host cannot run nyrend, nothing was installed:" >&2
+  printf '  - %s\n' "${missing[@]}" >&2
+  exit 1
+fi
+if [ -n "$check_only" ]; then
+  echo "install.sh: this host can run nyrend"
+  exit 0
+fi
 
 # A running nyrend freezes whoever writes its files and, with --enforce, refuses the stop signal,
 # unless the kill switch is set; it reports the switch. Set from here until the restart.
@@ -122,10 +189,11 @@ if [ -n "$control_plane" ]; then
 fi
 sed -i '/^NYREND_ARGS=/s/ *--dry-run//' /etc/nyren/nyrend.env
 if [ -n "$self_protect" ]; then
-  echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=lockdown,capability,landlock,yama,apparmor,bpf"' > /etc/default/grub.d/99-nyren-lsm.cfg
+  install -d -m 0755 /etc/default/grub.d
+  echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=$lsm_list\"" > /etc/default/grub.d/99-nyren-lsm.cfg
   update-grub
   grep -q '^NYREND_ARGS=.*--enforce' /etc/nyren/nyrend.env || sed -i '/^NYREND_ARGS=/s/$/ --enforce/' /etc/nyren/nyrend.env
-  if grep -qw bpf /sys/kernel/security/lsm; then
+  if grep -qw bpf "$sysfs/kernel/security/lsm"; then
     echo "install.sh: self-protection on (bpf LSM active). Kill switch: touch /run/nyren/disable-enforce"
   else
     echo "install.sh: self-protection set; reboot needed before it is active (bpf is not in the LSM list yet). Kill switch: touch /run/nyren/disable-enforce"

@@ -66,7 +66,8 @@ pub struct Config {
     /// TLS for `wss://` and the gateway; `None`: [`tls_config`].
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// One line on how the last connect went, rewritten when that changes: `<pid> accepted 0 -`,
-    /// `<pid> refused <http status> <reason>` or `<pid> failed 0 <error>`. `None`: not written.
+    /// `<pid> refused <http status> <reason>` or `<pid> failed 0 <reason>`, the reason one of a
+    /// fixed set (never text from the network). `None`: not written.
     pub status_path: Option<PathBuf>,
 }
 
@@ -591,6 +592,8 @@ async fn run(shared: Arc<Shared>, transport: impl Transport) {
 /// reads it to tell an accepted machine from a refused one.
 pub const STATUS_PATH: &str = "/run/nyren/uplink-status";
 
+const UNREACHABLE: &str = "cannot reach the control plane (network, DNS, TLS or proxy)";
+
 /// A repeated connect failure or disconnect is logged at most this often; a new kind at once.
 const REPEAT_EVERY: Duration = Duration::from_secs(600);
 
@@ -665,20 +668,20 @@ impl Report {
     }
 
     fn failed(&mut self, e: &io::Error) {
-        let (link, why) = match e.get_ref().and_then(|e| e.downcast_ref::<Refused>()) {
-            Some(r) => (Link::Refused(r.status), r.to_string()),
-            None => (Link::Failed, e.to_string()),
-        };
+        let refused = e.get_ref().and_then(|e| e.downcast_ref::<Refused>()).copied();
+        let link = refused.map_or(Link::Failed, |r| Link::Refused(r.status));
         let fresh = self.last.as_ref() != Some(&link);
         if let Some(n) = self.failure.due(fresh) {
-            match link {
-                Link::Refused(_) => {
-                    warn!("control plane refused the connection: {why}{}", since(n))
-                }
-                _ => warn!("cannot reach the control plane: {why}{}", since(n)),
+            match refused {
+                Some(r) => warn!("control plane refused the connection: {r}{}", since(n)),
+                None => warn!("cannot reach the control plane: {e}{}", since(n)),
             }
         }
         if fresh {
+            let why = match refused {
+                Some(r) => r.to_string(),
+                None => UNREACHABLE.to_owned(),
+            };
             self.set(link, &why);
         }
     }
@@ -693,7 +696,6 @@ impl Report {
                 Link::Refused(s) => ("refused", s),
                 Link::Failed => ("failed", 0),
             };
-            let why = why.replace(['\n', '\r'], " ");
             let line = format!("{} {state} {status} {why}\n", std::process::id());
             if let Err(e) = write_status(path, &line) {
                 debug!("uplink status {}: {e}", path.display());

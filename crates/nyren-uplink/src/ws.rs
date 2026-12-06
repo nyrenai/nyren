@@ -60,29 +60,14 @@ pub fn with_roots(roots: rustls::RootCertStore) -> Arc<ClientConfig> {
 }
 
 /// The control plane answered the upgrade with an HTTP status instead of switching protocols.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Only the status is kept: what is reported says no more than the status does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused {
     pub status: u16,
-    /// The control plane's own message (`{"error":{"message":…}}`), printable and cut short.
-    pub message: Option<String>,
 }
 
 impl Refused {
-    pub fn new(status: u16, body: Option<&[u8]>) -> Self {
-        let message = body
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-            .and_then(|v| v.get("error")?.get("message")?.as_str().map(str::to_owned))
-            .map(|m| {
-                m.chars()
-                    .filter(|c| !c.is_control())
-                    .take(200)
-                    .collect::<String>()
-            })
-            .filter(|m| !m.trim().is_empty());
-        Refused { status, message }
-    }
-
-    /// What the status means for this machine, in plain words.
+    /// What the status means for this machine, in plain words; one of a fixed set.
     pub fn reason(&self) -> &'static str {
         match self.status {
             401 => "the licence key is missing or not recognised",
@@ -102,11 +87,7 @@ impl Refused {
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP {}: {}", self.status, self.reason())?;
-        if let Some(m) = &self.message {
-            write!(f, " (control plane: {m})")?;
-        }
-        Ok(())
+        write!(f, "HTTP {}: {}", self.status, self.reason())
     }
 }
 
@@ -167,7 +148,9 @@ impl Transport for Ws {
             .await
             .map_err(|e| match e {
                 tungstenite::Error::Http(res) => {
-                    io::Error::other(Refused::new(res.status().as_u16(), res.body().as_deref()))
+                    io::Error::other(Refused {
+                        status: res.status().as_u16(),
+                    })
                 }
                 e => io::Error::other(e),
             })?;

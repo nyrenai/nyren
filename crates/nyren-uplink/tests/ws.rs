@@ -305,7 +305,7 @@ async fn refuse(l: &TcpListener, pki: &Pki, status: u16, message: &str) {
 }
 
 #[tokio::test]
-async fn a_refused_upgrade_carries_its_status_and_the_control_planes_message() {
+async fn a_refused_upgrade_carries_its_status_and_nothing_from_the_body() {
     let pki = pki();
     let (l, url) = listener().await;
     let t = ws(&url, &pki);
@@ -325,11 +325,10 @@ async fn a_refused_upgrade_carries_its_status_and_the_control_planes_message() {
     server.await.unwrap();
     let r = e.get_ref().unwrap().downcast_ref::<Refused>().unwrap();
     assert_eq!(r.status, 403);
-    assert_eq!(
-        r.message.as_deref(),
-        Some("this machine id is registered to another organisation")
-    );
-    assert!(!e.to_string().contains("nyren_lic_test"));
+    let shown = e.to_string();
+    assert!(shown.starts_with("HTTP 403: "));
+    assert!(!shown.contains("registered to another organisation"));
+    assert!(!shown.contains("nyren_lic_test"));
 }
 
 #[tokio::test]
@@ -367,7 +366,7 @@ async fn the_status_file_follows_refused_then_accepted() {
     let pid = std::process::id().to_string();
     let f: Vec<&str> = s.trim_end().splitn(4, ' ').collect();
     assert_eq!(&f[..3], &[pid.as_str(), "refused", "401"]);
-    assert!(f[3].contains("not recognised") && f[3].contains("unknown licence key"));
+    assert_eq!(f[3], "HTTP 401: the licence key is missing or not recognised");
     assert!(s.ends_with('\n') && s.lines().count() == 1);
     let (mut sock, _, _) = accept(&l, &pki).await;
     next_up(&mut sock).await;

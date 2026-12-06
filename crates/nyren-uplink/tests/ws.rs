@@ -309,15 +309,8 @@ async fn a_refused_upgrade_carries_its_status_and_nothing_from_the_body() {
     let pki = pki();
     let (l, url) = listener().await;
     let t = ws(&url, &pki);
-    let server = tokio::spawn(async move {
-        refuse(
-            &l,
-            &pki,
-            403,
-            "MARKER-FROM-THE-BODY\u{7}",
-        )
-        .await
-    });
+    let server =
+        tokio::spawn(async move { refuse(&l, &pki, 403, "MARKER-FROM-THE-BODY\u{7}").await });
     let e = match timeout(WAIT, t.connect()).await.unwrap() {
         Ok(_) => panic!("connected"),
         Err(e) => e,
@@ -370,7 +363,10 @@ async fn the_status_file_follows_refused_then_accepted() {
     let pid = std::process::id().to_string();
     let f: Vec<&str> = s.trim_end().splitn(4, ' ').collect();
     assert_eq!(&f[..3], &[pid.as_str(), "refused", "401"]);
-    assert_eq!(f[3], "HTTP 401: the licence key is missing or not recognised");
+    assert_eq!(
+        f[3],
+        "HTTP 401: the licence key is missing or not recognised"
+    );
     assert!(s.ends_with('\n') && s.lines().count() == 1);
     let (mut sock, _, _) = accept(&l, &pki).await;
     next_up(&mut sock).await;

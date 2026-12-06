@@ -147,11 +147,9 @@ impl Transport for Ws {
             )
             .await
             .map_err(|e| match e {
-                tungstenite::Error::Http(res) => {
-                    io::Error::other(Refused {
-                        status: res.status().as_u16(),
-                    })
-                }
+                tungstenite::Error::Http(res) => io::Error::other(Refused {
+                    status: res.status().as_u16(),
+                }),
                 e => io::Error::other(e),
             })?;
             let (ours, theirs) = tokio::io::duplex(2 * MAX_LINE);

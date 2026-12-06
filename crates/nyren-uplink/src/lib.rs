@@ -679,7 +679,10 @@ impl Report {
     }
 
     fn failed(&mut self, e: &io::Error) {
-        let refused = e.get_ref().and_then(|e| e.downcast_ref::<Refused>()).copied();
+        let refused = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Refused>())
+            .copied();
         let link = match refused {
             Some(r) if r.status == 429 || r.status >= 500 => Link::Failed(r.status),
             Some(r) => Link::Refused(r.status),
@@ -1055,7 +1058,11 @@ mod tests {
         let path = dir.join("uplink-status");
         let mut r = Report::new(Some(path.clone()));
         r.failed(&refused(403));
-        assert!(std::fs::read_to_string(&path).unwrap().contains(" refused 403 "));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(" refused 403 ")
+        );
         // The directory turns into a file: the next write fails.
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::write(&dir, "").unwrap();
@@ -1063,7 +1070,11 @@ mod tests {
         assert_eq!(r.written, None);
         std::fs::remove_file(&dir).unwrap();
         r.connected();
-        assert!(std::fs::read_to_string(&path).unwrap().contains(" accepted 0 -"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(" accepted 0 -")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

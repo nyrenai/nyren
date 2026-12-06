@@ -297,7 +297,7 @@ async fn refuse(l: &TcpListener, pki: &Pki, status: u16, message: &str) {
     }
     let body = serde_json::json!({ "error": { "code": "x", "message": message } }).to_string();
     let res = format!(
-        "HTTP/1.1 {status} No\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} No\r\nx-marker: MARKER-FROM-A-HEADER\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     tls.write_all(res.as_bytes()).await.unwrap();
@@ -314,7 +314,7 @@ async fn a_refused_upgrade_carries_its_status_and_nothing_from_the_body() {
             &l,
             &pki,
             403,
-            "this machine id is registered to another organisation\u{7}",
+            "MARKER-FROM-THE-BODY\u{7}",
         )
         .await
     });
@@ -325,10 +325,11 @@ async fn a_refused_upgrade_carries_its_status_and_nothing_from_the_body() {
     server.await.unwrap();
     let r = e.get_ref().unwrap().downcast_ref::<Refused>().unwrap();
     assert_eq!(r.status, 403);
-    let shown = e.to_string();
-    assert!(shown.starts_with("HTTP 403: "));
-    assert!(!shown.contains("registered to another organisation"));
-    assert!(!shown.contains("nyren_lic_test"));
+    assert_eq!(
+        e.to_string(),
+        format!("HTTP 403: {}", Refused { status: 403 }.reason())
+    );
+    assert!(!e.to_string().contains("MARKER"));
 }
 
 #[tokio::test]

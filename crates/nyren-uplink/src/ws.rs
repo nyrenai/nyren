@@ -75,7 +75,7 @@ impl Refused {
                 "the licence key is not valid for this machine, or this machine id is registered to another organisation"
             }
             409 => {
-                "another machine with the same machine id (/etc/machine-id) is connected; a VM cloned from a template keeps the template's id"
+                "a connection with this machine id is already live: another VM with the same /etc/machine-id (a VM cloned from a template), or this VM's previous connection for a few seconds after a restart"
             }
             426 | 400 => "the address is not a nyren control plane uplink",
             429 => "too many connection attempts; retrying",

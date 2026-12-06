@@ -607,8 +607,13 @@ enum Link {
 /// The journal lines and the status file for the connect loop.
 struct Report {
     path: Option<PathBuf>,
+    /// The state of the last connect, and the one the status file holds now.
     last: Option<Link>,
+    written: Option<Link>,
+    /// The last failure, so a link that flaps between accepted and refused stays rate-limited.
+    failure_kind: Option<Link>,
     failure: Quiet,
+    recovered: Quiet,
     drop: Quiet,
 }
 
@@ -648,17 +653,21 @@ impl Report {
         Report {
             path,
             last: None,
+            written: None,
+            failure_kind: None,
             failure: Quiet::default(),
+            recovered: Quiet::default(),
             drop: Quiet::default(),
         }
     }
 
     fn connected(&mut self) {
-        if self.last.as_ref().is_some_and(|l| *l != Link::Accepted) {
-            warn!("control plane accepted the connection");
+        if self.last.as_ref().is_some_and(|l| *l != Link::Accepted)
+            && let Some(n) = self.recovered.due(false)
+        {
+            warn!("control plane accepted the connection{}", since(n));
         }
         self.set(Link::Accepted, "-");
-        self.failure = Quiet::default();
     }
 
     fn disconnected(&mut self, e: &io::Error) {
@@ -670,38 +679,42 @@ impl Report {
     fn failed(&mut self, e: &io::Error) {
         let refused = e.get_ref().and_then(|e| e.downcast_ref::<Refused>()).copied();
         let link = refused.map_or(Link::Failed, |r| Link::Refused(r.status));
-        let fresh = self.last.as_ref() != Some(&link);
+        let fresh = self.failure_kind.as_ref() != Some(&link);
         if let Some(n) = self.failure.due(fresh) {
             match refused {
                 Some(r) => warn!("control plane refused the connection: {r}{}", since(n)),
                 None => warn!("cannot reach the control plane: {e}{}", since(n)),
             }
         }
-        if fresh {
-            let why = match refused {
-                Some(r) => r.to_string(),
-                None => UNREACHABLE.to_owned(),
-            };
-            self.set(link, &why);
-        }
+        let why = match refused {
+            Some(r) => r.to_string(),
+            None => UNREACHABLE.to_owned(),
+        };
+        self.failure_kind = Some(link.clone());
+        self.set(link, &why);
     }
 
+    /// Rewrites the status file when it does not hold `link` yet; a failed write is retried at
+    /// the next connect.
     fn set(&mut self, link: Link, why: &str) {
-        if self.last.as_ref() == Some(&link) {
+        self.last = Some(link.clone());
+        if self.written.as_ref() == Some(&link) {
             return;
         }
-        if let Some(path) = &self.path {
-            let (state, status) = match link {
-                Link::Accepted => ("accepted", 0),
-                Link::Refused(s) => ("refused", s),
-                Link::Failed => ("failed", 0),
-            };
-            let line = format!("{} {state} {status} {why}\n", std::process::id());
-            if let Err(e) = write_status(path, &line) {
+        let Some(path) = &self.path else { return };
+        let (state, status) = match link {
+            Link::Accepted => ("accepted", 0),
+            Link::Refused(s) => ("refused", s),
+            Link::Failed => ("failed", 0),
+        };
+        let line = format!("{} {state} {status} {why}\n", std::process::id());
+        match write_status(path, &line) {
+            Ok(()) => self.written = Some(link),
+            Err(e) => {
+                self.written = None;
                 debug!("uplink status {}: {e}", path.display());
             }
         }
-        self.last = Some(link);
     }
 }
 
@@ -974,7 +987,7 @@ fn on_line(shared: &Arc<Shared>, line: &[u8]) {
                     }
                     shared.enqueue(Up::reply(&shared.vm_id, id, false, detail));
                 }
-                None => warn!("dropped an undecodable line from the control plane: {e}"),
+                None => warn!("dropped an undecodable line from the control plane"),
             }
         }
     }
@@ -1008,5 +1021,43 @@ mod tests {
         assert_eq!(q.due_at(t + Duration::from_secs(20), false), None);
         assert_eq!(q.due_at(t + REPEAT_EVERY, false), Some(2));
         assert_eq!(q.due_at(t + REPEAT_EVERY, true), Some(0));
+    }
+
+    fn refused(status: u16) -> io::Error {
+        io::Error::other(Refused { status })
+    }
+
+    #[test]
+    fn a_link_flapping_between_accepted_and_refused_stays_rate_limited() {
+        let mut r = Report::new(None);
+        r.failed(&refused(409));
+        assert_eq!(r.failure.held, 0);
+        for _ in 0..5 {
+            r.connected();
+            r.failed(&refused(409));
+        }
+        assert_eq!(r.failure.held, 5);
+        assert_eq!(r.recovered.held, 4);
+        r.failed(&refused(401));
+        assert_eq!(r.failure.held, 0, "a new kind is logged at once");
+    }
+
+    #[test]
+    fn a_failed_status_write_is_retried_at_the_next_connect() {
+        let dir = std::env::temp_dir().join(format!("nyren-status-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("uplink-status");
+        let mut r = Report::new(Some(path.clone()));
+        r.failed(&refused(403));
+        assert!(std::fs::read_to_string(&path).unwrap().contains(" refused 403 "));
+        // The directory turns into a file: the next write fails.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        r.connected();
+        assert_eq!(r.written, None);
+        std::fs::remove_file(&dir).unwrap();
+        r.connected();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(" accepted 0 -"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

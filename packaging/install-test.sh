@@ -37,7 +37,20 @@ echo BTF > "$sys/kernel/btf/vmlinux"
 echo lockdown,capability,landlock,yama,apparmor > "$sys/kernel/security/lsm"
 mkdir -p /etc/default
 [ -e /etc/default/grub ] || touch /etc/default/grub
-stub systemctl '[ "$1 $2" = "cat ascii-agent.service" ] && { [ -n "${STUB_BOAT:-}" ]; exit; }; echo "systemctl $*" >> "$LOG"'
+# systemctl show -p FragmentPath --value ascii-agent.service: the unit file on a Boat sandbox (STUB_BOAT=1),
+# nothing elsewhere; in a chroot (STUB_CHROOT=1) systemctl ignores every command and exits 0.
+cat > "$stubs/systemctl" <<'EOF'
+#!/bin/sh
+if [ -n "${STUB_CHROOT:-}" ]; then echo "Running in chroot, ignoring command '$1'" >&2; exit 0; fi
+if [ "$*" = "show -p FragmentPath --value ascii-agent.service" ]; then
+  [ -z "${STUB_BOAT:-}" ] || echo "$STUB_UNIT"
+  exit 0
+fi
+echo "systemctl $*" >> "$LOG"
+EOF
+chmod +x "$stubs/systemctl"
+mkdir -p "$work/run-systemd"
+echo '[Service]' > "$work/ascii-agent.service"
 # curl -fsSL -o <file> <url>: the file gets GGUF and the URL as its content, or an HTML page for a URL with "login".
 stub curl 'echo "curl $*" >> "$LOG"; case "$4" in *login*) echo "<html>" > "$3" ;; *) printf "GGUF%s\n" "$4" > "$3" ;; esac'
 
@@ -58,7 +71,8 @@ run() {
   shift
   : > "$log"
   code=0
-  out=$(env PATH="$stubs:$PATH" LOG="$log" NYREN_NO_START=1 NYREN_SYSFS="$sys" NYREN_KERNEL=6.8.0-49-generic "${env[@]}" bash "$pkg/install.sh" "$@" 2>&1) || code=$?
+  out=$(env PATH="$stubs:$PATH" LOG="$log" NYREN_NO_START=1 NYREN_SYSFS="$sys" NYREN_KERNEL=6.8.0-49-generic \
+    NYREN_RUN_SYSTEMD="$work/run-systemd" STUB_UNIT="$work/ascii-agent.service" "${env[@]}" bash "$pkg/install.sh" "$@" 2>&1) || code=$?
 }
 
 installed_profile() {
@@ -80,6 +94,18 @@ run STUB_BOAT=1 -- --profile strict
 check "boat sandbox, explicit --profile: exit 0" '[ "$code" = 0 ]'
 check "boat sandbox, explicit --profile: no boat message" '! grep -q "Boat agent detected" <<< "$out"'
 check "boat sandbox, explicit --profile: strict installed" '[ "$(installed_profile)" = strict ]'
+
+clean
+run STUB_CHROOT=1 STUB_BOAT=1 -- --skip-preflight
+check "chroot (image build), systemctl exits 0: strict, no boat message" '[ "$code" = 0 ] && [ "$(installed_profile)" = strict ] && ! grep -q "Boat agent detected" <<< "$out"'
+
+clean
+run STUB_BOAT=1 NYREN_RUN_SYSTEMD="$work/no-systemd" --
+check "systemd not running (container, chroot): strict" '[ "$code" = 0 ] && [ "$(installed_profile)" = strict ]'
+
+clean
+run STUB_BOAT=1 STUB_UNIT="$work/missing.service" --
+check "ascii-agent named but its unit file missing: strict" '[ "$code" = 0 ] && [ "$(installed_profile)" = strict ]'
 
 clean
 run --

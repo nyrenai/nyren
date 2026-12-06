@@ -36,13 +36,27 @@ ssh_vm() { ssh -q -i "$work/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnow
 for _ in $(seq 60); do ssh_vm true 2>/dev/null && break; sleep 5; done
 
 ssh_vm 'set -x; cloud-init status --wait; cat /proc/cmdline; cat /sys/kernel/security/lsm; echo; cat /etc/machine-id;
-  ls -l /var/lib/nyren; sleep 5; systemctl is-active nyrend; sudo journalctl -b -u nyrend --no-pager | grep -E "systemd\\[|nyrend: " | head -n 60' | tee "$work/result.txt"
-grep -qx active "$work/result.txt"
-grep -q attached "$work/result.txt"
+  ls -l /var/lib/nyren; grep "^NYREND_ARGS=" /etc/nyren/nyrend.env; sleep 5; systemctl is-active nyrend;
+  sudo journalctl -b -u nyrend --no-pager | grep -E "systemd\\[|nyrend: " | head -n 60' | tee "$work/result.txt"
+# What the image promises: the daemon of this tree, the strict profile, self-protection off (as install.sh
+# without --self-protect), its hooks attached, and the default model under its own file name.
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n1)
+model_url=${MODEL_URL:-$(sed -n 's/^default_model=//p' "$root/packaging/install.sh")}
+model_name=${model_url%%[?#]*}
+model_name=${model_name##*/}
+expect() { grep -qE "$1" "$work/result.txt" || { echo "image-test: expected $2" >&2; exit 1; }; }
+expect '^status: done$' "cloud-init to finish without errors"
+expect '^active$' "nyrend active"
+expect "nyrend: version ${version//./\\.}\$" "nyrend $version"
+expect 'nyrend: profile strict ' "the strict profile"
+expect '^NYREND_ARGS=$' "empty NYREND_ARGS (no --enforce)"
+expect 'nyrend: enforce=false$' "self-protection off"
+expect 'attached' "the hooks attached"
 # An image built with NYREN_LLAMA=0 has no model runtime; any other must load its model.
 if [ "${NYREN_LLAMA:-1}" = 0 ]; then
-  grep -q "built without the llama feature" "$work/result.txt"
+  expect "built without the llama feature" "no model runtime"
 else
-  grep -q "nyrend: model .* loaded" "$work/result.txt"
+  expect "nyrend: model ${model_name//./\\.} loaded in [0-9]+ ms, threshold ${EXPECT_THRESHOLD:-0.9}\$" "model $model_name at threshold ${EXPECT_THRESHOLD:-0.9}"
 fi
 echo "image-test: first boot OK"

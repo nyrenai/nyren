@@ -54,7 +54,15 @@ model=${1:-}
 control_plane=${2:-}
 [ -z "$model_sha256" ] || [ -n "$model" ] || die "--model-sha256 checks a model given after it"
 
-if [ -z "$profile_given" ] && systemctl cat ascii-agent.service >/dev/null 2>&1; then
+# A Boat sandbox: systemd is running and ascii-agent.service has a unit file. In a chroot (an image
+# build) systemctl ignores the query and still exits 0, so only a unit file it names counts.
+boat_agent() {
+  [ -d "${NYREN_RUN_SYSTEMD:-/run/systemd/system}" ] || return 1
+  local unit
+  unit=$(systemctl show -p FragmentPath --value ascii-agent.service 2>/dev/null) || return 1
+  [ -n "$unit" ] && [ -f "$unit" ]
+}
+if [ -z "$profile_given" ] && boat_agent; then
   profile=boat
   echo "Boat agent detected and no --profile given: using the boat profile (--profile <name> picks another)."
 fi

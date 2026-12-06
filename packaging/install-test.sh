@@ -123,6 +123,9 @@ check "no BTF: writes nothing" 'nothing_written'
 fresh
 run -- --skip-preflight
 check "no BTF with --skip-preflight: installs" '[ "$code" = 0 ] && [ -e /usr/local/bin/nyrend ]'
+fresh
+run -- --check --skip-preflight
+check "--check ignores --skip-preflight: no BTF still fails" '[ "$code" = 1 ] && nothing_written'
 mv "$sys/kernel/btf/vmlinux.off" "$sys/kernel/btf/vmlinux"
 
 for k in 5.4.0-216-generic 4.18.0-553.el8_10.x86_64 garbage; do
@@ -138,6 +141,8 @@ done
 fresh
 run STUB_CONTAINER=lxc --
 check "container: fails, names it, writes nothing" '[ "$code" = 1 ] && grep -q "this is a container (lxc)" <<< "$out" && nothing_written'
+run STUB_CONTAINER=wsl -- --check
+check "WSL2 is not refused as a container" '[ "$code" = 0 ]'
 
 mv "$sys/kernel/btf/vmlinux" "$sys/kernel/btf/vmlinux.off"
 fresh
@@ -159,6 +164,28 @@ run -- --self-protect
 check "--self-protect without a readable LSM list: fails, writes nothing" '[ "$code" = 1 ] && grep -q "cannot read the active LSMs" <<< "$out" && nothing_written && [ ! -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
 mv "$sys/kernel/security/lsm.off" "$sys/kernel/security/lsm"
 echo lockdown,capability,landlock,yama,apparmor > "$sys/kernel/security/lsm"
+mkdir -p /boot
+echo "# CONFIG_BPF_LSM is not set" > /boot/config-6.8.0-49-generic
+fresh
+run -- --self-protect
+check "--self-protect on a kernel without the bpf LSM: fails, writes nothing" '[ "$code" = 1 ] && grep -q "built without the bpf LSM" <<< "$out" && nothing_written'
+run -- --check
+check "a kernel without the bpf LSM is fine without --self-protect" '[ "$code" = 0 ]'
+echo CONFIG_BPF_LSM=y > /boot/config-6.8.0-49-generic
+run -- --check --self-protect
+check "--self-protect on a kernel with the bpf LSM: passes" '[ "$code" = 0 ]'
+rm -f /boot/config-6.8.0-49-generic
+cp /etc/default/grub /etc/default/grub.keep
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet lsm=lockdown,capability,selinux"' >> /etc/default/grub
+fresh
+run -- --self-protect
+check "--self-protect with an lsm= staged in /etc/default/grub: fails, names it, writes nothing" '[ "$code" = 1 ] && grep -q "/etc/default/grub already sets lsm=" <<< "$out" && nothing_written'
+mv /etc/default/grub.keep /etc/default/grub
+mkdir -p /etc/default/grub.d
+echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT lsm=old,bpf"' > /etc/default/grub.d/99-nyren-lsm.cfg
+run -- --check --self-protect
+check "--self-protect: its own earlier drop-in does not count as staged" '[ "$code" = 0 ]'
+rm -f /etc/default/grub.d/99-nyren-lsm.cfg
 mv /etc/default/grub /etc/default/grub.off
 fresh
 run -- --self-protect

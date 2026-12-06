@@ -59,12 +59,14 @@ case "$profile" in ''|*/*) die "unknown profile '$profile'" ;; esac
 
 # The eBPF programs need the kernel's BTF and ring buffers (5.8); BPF does not load in a container.
 sysfs=${NYREN_SYSFS:-/sys}
+kernel=${NYREN_KERNEL:-$(uname -r)}
 lsm_list=
 missing=()
+# --check always checks.
+[ -z "$check_only" ] || preflight=1
 if [ -n "$preflight" ]; then
   [ -r "$sysfs/kernel/btf/vmlinux" ] ||
     missing+=("$sysfs/kernel/btf/vmlinux is missing: this kernel was built without BTF (CONFIG_DEBUG_INFO_BTF=y)")
-  kernel=${NYREN_KERNEL:-$(uname -r)}
   major=${kernel%%.*}
   minor=${kernel#*.}
   minor=${minor%%[!0-9]*}
@@ -74,7 +76,8 @@ if [ -n "$preflight" ]; then
          missing+=("kernel $kernel is too old: 5.8 or later is needed (BPF ring buffers)") ;;
   esac
   if command -v systemd-detect-virt >/dev/null; then
-    if container=$(systemd-detect-virt --container 2>/dev/null); then
+    # WSL2 runs its own kernel, where BPF loads like on a VM.
+    if container=$(systemd-detect-virt --container 2>/dev/null) && [ "$container" != wsl ]; then
       missing+=("this is a container ($container): nyrend loads eBPF programs into the kernel and runs on the VM or host itself")
     fi
   elif [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
@@ -83,12 +86,17 @@ if [ -n "$preflight" ]; then
 fi
 if [ -n "$self_protect" ]; then
   # The bpf LSM joins the LSMs active now, in their order, so none of them is dropped at the reboot.
-  if [ -r "$sysfs/kernel/security/lsm" ]; then
-    lsm_list=$(tr -d ' \n' < "$sysfs/kernel/security/lsm")
+  if [ -r "$sysfs/kernel/security/lsm" ] && lsm_list=$(tr -d ' \n' 2>/dev/null < "$sysfs/kernel/security/lsm"); then
     case ",$lsm_list," in *,bpf,*) ;; *) lsm_list=${lsm_list:+$lsm_list,}bpf ;; esac
   else
     missing+=("--self-protect: cannot read the active LSMs from $sysfs/kernel/security/lsm")
   fi
+  if grep -q '^# CONFIG_BPF_LSM is not set' "${NYREN_BOOT:-/boot}/config-$kernel" 2>/dev/null; then
+    missing+=("--self-protect: kernel $kernel is built without the bpf LSM (CONFIG_BPF_LSM), so it cannot be turned on; install without --self-protect")
+  fi
+  staged=$(grep -lE '^[^#]*lsm=' /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null | grep -v '/99-nyren-lsm\.cfg$' || true)
+  [ -z "$staged" ] ||
+    missing+=("--self-protect: $(echo $staged) already sets lsm= for the next boot; add bpf to that list yourself, then install without --self-protect and add --enforce to NYREND_ARGS in /etc/nyren/nyrend.env")
   command -v update-grub >/dev/null && [ -f /etc/default/grub ] ||
     missing+=("--self-protect: no update-grub and /etc/default/grub here; add 'lsm=${lsm_list:-<active LSMs>,bpf}' to the kernel command line your own way, then install without --self-protect and add --enforce to NYREND_ARGS in /etc/nyren/nyrend.env")
 fi

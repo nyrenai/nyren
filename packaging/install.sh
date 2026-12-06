@@ -98,13 +98,8 @@ if [ -n "$self_protect" ]; then
   if grep -q '^# CONFIG_BPF_LSM is not set' "${NYREN_BOOT:-/boot}/config-$kernel" 2>/dev/null; then
     missing+=("--self-protect: kernel $kernel is built without the bpf LSM (CONFIG_BPF_LSM), so it cannot be turned on; install without --self-protect")
   fi
-  # An lsm= the administrator staged for the next boot wins over ours; one that already has bpf needs nothing from us.
+  # An lsm= the administrator staged for the next boot is theirs to change.
   staged=$(grep -lE '^[^#]*lsm=' /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null | grep -v '/99-nyren-lsm\.cfg$' || true)
-  grub_lsm=1
-  if [ -n "$staged" ] && ! grep -hE '^[^#]*lsm=' $staged | grep -vqE 'lsm=([^" ]*,)?bpf([," ]|$)'; then
-    grub_lsm=
-    staged=
-  fi
   [ -z "$staged" ] ||
     missing+=("--self-protect: $(echo $staged) already sets lsm= for the next boot; add bpf to that list yourself, then install without --self-protect and add --enforce to NYREND_ARGS in /etc/nyren/nyrend.env")
   command -v update-grub >/dev/null && [ -f /etc/default/grub ] ||
@@ -194,11 +189,9 @@ if [ -n "$control_plane" ]; then
 fi
 sed -i '/^NYREND_ARGS=/s/ *--dry-run//' /etc/nyren/nyrend.env
 if [ -n "$self_protect" ]; then
-  if [ -n "$grub_lsm" ]; then
-    install -d -m 0755 /etc/default/grub.d
-    echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=$lsm_list\"" > /etc/default/grub.d/99-nyren-lsm.cfg
-    update-grub
-  fi
+  install -d -m 0755 /etc/default/grub.d
+  echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=$lsm_list\"" > /etc/default/grub.d/99-nyren-lsm.cfg
+  update-grub
   grep -q '^NYREND_ARGS=.*--enforce' /etc/nyren/nyrend.env || sed -i '/^NYREND_ARGS=/s/$/ --enforce/' /etc/nyren/nyrend.env
   if grep -qw bpf "$sysfs/kernel/security/lsm"; then
     echo "install.sh: self-protection on (bpf LSM active). Kill switch: touch /run/nyren/disable-enforce"

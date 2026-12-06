@@ -2574,7 +2574,8 @@ mod tests {
     /// Field 3 (state char) of `/proc/<pid>/stat`: 'T' is stopped, 'R'/'S' running/sleeping.
     fn proc_state_of(pid: u32) -> Option<char> {
         let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        s[s.rfind(')')? + 1..].split_whitespace().next()?.chars().next()
+        let tail = &s[s.rfind(')')? + 1..];
+        tail.split_whitespace().next()?.chars().next()
     }
 
     /// Polls up to `secs` until `pid`'s state satisfies `want` on a DEFINITE read (an unreadable

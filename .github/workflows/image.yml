@@ -6,6 +6,16 @@ on:
     paths:
       - packaging/**
       - .github/workflows/image.yml
+      # image-test.sh reads nyrend's startup lines.
+      - crates/nyrend/**
+      - crates/nyren-detect/**
+  # Build and first-boot test only: publishing needs workflow_dispatch with publish set.
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/image.yml
+      - crates/nyrend/**
+      - crates/nyren-detect/**
   workflow_dispatch:
     inputs:
       tag:
@@ -20,8 +30,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ubuntu-image
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('ubuntu-image-pr-{0}', github.ref) || 'ubuntu-image' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   image:
@@ -30,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
 
       - name: Check the version
@@ -58,7 +69,7 @@ jobs:
         run: packaging/image-test.sh dist/image/nyren-ubuntu-24.04-amd64.qcow2
 
       - name: Publish to R2
-        if: inputs.publish
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

@@ -2,7 +2,49 @@
 # First-boot test of an image from image.sh under QEMU/KVM: a cloud-init seed adds a test user,
 # then over ssh check nyrend is active and its hooks attached.
 # usage: [NYREN_LLAMA=0] packaging/image-test.sh dist/image/<name>.qcow2
+#        packaging/image-test.sh --self-test   (checks the model-line matcher only, no VM)
+# The daemon lines read from this boot's run of nyrend (stderr, "run: " added here): "nyrend: version",
+# "nyrend: profile", "nyrend: enforce=", "nyrend: attached ... lsm/task_kill", and the model line
+# from model_loaded_line in crates/nyrend/src/pipeline.rs (or "built without the llama feature").
 set -euo pipefail
+
+re_escape() { printf '%s' "$1" | sed 's/[][\\.*^$+?(){}|/]/\\&/g'; }
+# The model line: the model's own file name, "loaded in <ms> ms" and the threshold, last; fields
+# the daemon adds after the name, such as its size, in parentheses.
+model_line_re() {
+  printf '^run: nyrend: model %s( \\([^()]*\\))* loaded in [0-9]+ ms, threshold %s$' \
+    "$(re_escape "$1")" "$(re_escape "$2")"
+}
+
+if [ "${1:-}" = --self-test ]; then
+  m=granite-4.0-350m-Q4_K_M.gguf
+  re=$(model_line_re "$m" 0.9)
+  fail=0
+  check() {
+    if grep -qE "$re" <<<"$2"; then got=accept; else got=reject; fi
+    [ "$got" = "$1" ] || { echo "image-test --self-test: should $1: $2" >&2; fail=1; }
+  }
+  check accept "run: nyrend: model $m loaded in 1515 ms, threshold 0.9"
+  check accept "run: nyrend: model $m (226 MiB) loaded in 1515 ms, threshold 0.9"
+  check accept "run: nyrend: model $m (226 MiB) (q4) loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: model $m (226 MiB) loaded in 1515 ms, threshold 0.95"
+  check reject "run: nyrend: model $m (226 MiB) loaded in 1515 ms, threshold 0.8"
+  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.9, failed"
+  check reject "run: nyrend: model $m loaded in 1515 ms"
+  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.95, threshold 0.9"
+  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.9 (fallback)"
+  check reject "run: nyrend: model $m loaded in  ms, threshold 0.9"
+  check reject "run: nyrend: model $m failed loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: model x$m loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: model $m.part loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: model granite-4X0-350m-Q4_K_M.gguf loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: model other.gguf loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: load model /var/lib/nyren/models/$m: llama: failed to load"
+  check reject "run: nyrend: built without the llama feature, ignoring model /var/lib/nyren/models/$m"
+  check reject "nyrend: model $m loaded in 1515 ms, threshold 0.9"
+  [ "$fail" = 0 ] && echo "image-test --self-test: OK"
+  exit "$fail"
+fi
 
 image=$(readlink -f "$1")
 work=$(mktemp -d)
@@ -26,6 +68,8 @@ EOF
 cloud-localds "$work/seed.img" "$work/user-data"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$work/disk.qcow2"
 
+# The console log is the test user's file, written by its own shell.
+# shellcheck disable=SC2024
 sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -nographic \
   -drive file="$work/disk.qcow2",if=virtio -drive file="$work/seed.img",if=virtio,format=raw \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 \
@@ -50,6 +94,7 @@ model_name=${model_url%%[?#]*}
 model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
 case "$model_name" in ''|.*) model_name=model.gguf ;; *.gguf) ;; *) model_name=$model_name.gguf ;; esac
 threshold=${EXPECT_THRESHOLD:-0.9}
+[[ $threshold =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "image-test: EXPECT_THRESHOLD must be a number, got '$threshold'" >&2; exit 1; }
 expect() { grep -qE "$1" "$work/result.txt" || { echo "image-test: expected $2" >&2; exit 1; }; }
 expect '^cloud-init rc=0$' "cloud-init to finish without errors"
 expect '^active$' "nyrend active"
@@ -64,6 +109,6 @@ expect '^run: nyrend: attached .*lsm/task_kill' "the hooks attached"
 if [ "${NYREN_LLAMA:-1}" = 0 ]; then
   expect "^run: nyrend: .*built without the llama feature" "no model runtime"
 else
-  expect "^run: nyrend: model ${model_name//./\\.} loaded in [0-9]+ ms, threshold ${threshold//./\\.}\$" "model $model_name at threshold $threshold"
+  expect "$(model_line_re "$model_name" "$threshold")" "model $model_name at threshold $threshold"
 fi
 echo "image-test: first boot OK"

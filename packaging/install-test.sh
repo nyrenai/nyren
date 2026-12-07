@@ -120,6 +120,10 @@ run --
 check "no boat agent: exit 0" '[ "$code" = 0 ]'
 check "no boat agent: strict is the default" '[ "$(installed_profile)" = strict ]'
 check "no tailscale step" '! grep -qi tailscale <<< "$out"'
+# The unit must create its own /run/nyren so the emergency kill switch always has a directory
+# (/run is tmpfs; a rebooted host with no control plane configured has nothing else to create it).
+check "unit declares RuntimeDirectory=nyren" 'grep -q "^RuntimeDirectory=nyren$" /etc/systemd/system/nyrend.service'
+check "unit preserves the runtime dir across restart" 'grep -q "^RuntimeDirectoryPreserve=yes$" /etc/systemd/system/nyrend.service'
 
 for p in "$pkg"/profiles/*.toml; do
   name=$(basename "$p" .toml)

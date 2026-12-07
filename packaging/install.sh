@@ -293,9 +293,9 @@ if [ -n "$self_protect" ]; then
   update-grub
   grep -q '^NYREND_ARGS=.*--enforce' /etc/nyren/nyrend.env || sed -i '/^NYREND_ARGS=/s/$/ --enforce/' /etc/nyren/nyrend.env
   if grep -qw bpf "$sysfs/kernel/security/lsm"; then
-    echo "install.sh: self-protection on (bpf LSM active). Kill switch: touch /run/nyren/disable-enforce"
+    echo "install.sh: self-protection on (bpf LSM active). Kill switch (the unit creates /run/nyren, so this works once nyrend has started, even with no control plane): touch /run/nyren/disable-enforce"
   else
-    echo "install.sh: self-protection set; reboot needed before it is active (bpf is not in the LSM list yet). Kill switch: touch /run/nyren/disable-enforce"
+    echo "install.sh: self-protection set; reboot needed before it is active (bpf is not in the LSM list yet). Kill switch (the unit creates /run/nyren, so this works once nyrend has started, even with no control plane): touch /run/nyren/disable-enforce"
   fi
 fi
 

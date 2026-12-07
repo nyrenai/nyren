@@ -33,6 +33,9 @@ setup() {
   : > /etc/systemd/system/nyrend.service
   : > /etc/systemd/system/nyren.slice
   : > /etc/default/grub.d/99-nyren-lsm.cfg
+  # The hosted installer drops a systemd override in; uninstall must remove the whole dir (D3).
+  mkdir -p /etc/systemd/system/nyrend.service.d
+  : > /etc/systemd/system/nyrend.service.d/licence.conf
   : > /var/lib/nyren/held.state
 }
 
@@ -45,6 +48,16 @@ check "the unit is stopped BEFORE --release-all (so it cannot re-freeze a thawed
 check "--release-all is invoked while the binary still exists" 'grep -q "nyrend --release-all" "$log"'
 check "the unit is disabled" 'grep -q "systemctl disable nyrend" "$log"'
 check "the binary, config, state and unit files are removed" '[ ! -e /usr/local/bin/nyrend ] && [ ! -e /etc/nyren ] && [ ! -e /var/lib/nyren ] && [ ! -e /etc/systemd/system/nyrend.service ] && [ ! -e /etc/systemd/system/nyren.slice ]'
+check "the systemd override directory (nyrend.service.d) is removed (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d ]'
+check "the reboot/grub note IS printed when the grub drop-in existed (D7)" 'grep -q "run update-grub and reboot" "$work/out"'
+
+# --- 1b) No grub drop-in (installed without --self-protect): the reboot/grub note is suppressed (D7). ---
+setup
+rm -f /etc/default/grub.d/99-nyren-lsm.cfg
+if run > "$work/out" 2>&1; then ok "uninstall exits 0 with no grub drop-in"; else not_ok "uninstall exits 0 with no grub drop-in"; fi
+check "the grub/reboot note is NOT printed when no drop-in was present (D7)" '! grep -q "update-grub" "$work/out"'
+check "it still reports nyrend removed" 'grep -q "nyrend removed" "$work/out"'
+check "the override directory is still removed without a grub drop-in (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d ]'
 
 # --- 2) --release-all fails: ABORT, and KEEP the binary + state + unit files (nothing removed). ---
 setup

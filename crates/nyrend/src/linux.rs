@@ -372,6 +372,7 @@ async fn daemon(args: Args) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut enforce = None;
     let mut kills = 0u64;
+    let mut last_kill_report: Option<std::time::Instant> = None;
     let mut switch_was = false;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
@@ -414,7 +415,17 @@ async fn daemon(args: Args) -> Result<()> {
                 });
                 let total: u64 = counts.get(&0, 0)?.iter().sum();
                 if total != kills {
-                    println!("lsm task_kill calls={total}");
+                    // The LSM task_kill counter rises on every refused kill; under --enforce that
+                    // can be several a second. Report the cumulative total at most once every 5
+                    // minutes, so the journal shows kill-guard activity without the per-second spam
+                    // the v0.1.4 acceptance run saw.
+                    let now = std::time::Instant::now();
+                    if last_kill_report
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(300))
+                    {
+                        println!("lsm task_kill calls={total}");
+                        last_kill_report = Some(now);
+                    }
                     kills = total;
                 }
             }

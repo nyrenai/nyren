@@ -103,11 +103,23 @@ fi
 
 # 3) Everything released (or nothing was held): remove the unit and files. Idempotent.
 "$systemctl" disable nyrend 2>/dev/null || true
-rm -f /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice /etc/default/grub.d/99-nyren-lsm.cfg
+# Note whether --self-protect's grub drop-in was ever placed, so the reboot note below prints ONLY
+# when it was: an install without --self-protect never creates it, so the note was noise there.
+grub_dropin=/etc/default/grub.d/99-nyren-lsm.cfg
+had_grub_dropin=0
+[ -e "$grub_dropin" ] && had_grub_dropin=1
+rm -f /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice "$grub_dropin"
+# Remove the whole nyren systemd override directory so no unit fragment survives the uninstall. The
+# hosted installer drops nyrend.service.d/licence.conf in (an EnvironmentFile *reference*, not the
+# key); the key itself lives in /etc/nyren/licence.env and is removed below with /etc/nyren.
+rm -rf /etc/systemd/system/nyrend.service.d
 "$systemctl" daemon-reload 2>/dev/null || true
 rm -f "$bin"
 rm -rf /etc/nyren /var/lib/nyren /run/nyren
 
-echo "uninstall.sh: nyrend removed. If --self-protect added bpf to the kernel LSM list, that persists until the"
-echo "  next boot; its grub drop-in (/etc/default/grub.d/99-nyren-lsm.cfg) has been removed, so run update-grub"
-echo "  and reboot to drop it."
+if [ "$had_grub_dropin" = 1 ]; then
+  echo "uninstall.sh: nyrend removed. --self-protect had added bpf to the kernel LSM list; that persists until"
+  echo "  the next boot. Its grub drop-in ($grub_dropin) has been removed, so run update-grub and reboot to drop it."
+else
+  echo "uninstall.sh: nyrend removed."
+fi

@@ -2296,14 +2296,23 @@ fn load_judge(model: &std::path::Path, threshold: Option<f64>) -> Option<Box<dyn
         .map_or(String::new(), |n| n.to_string_lossy().into_owned());
     cfg.threshold = threshold.unwrap_or_else(|| decide::model_threshold(&file_name));
     let t = std::time::Instant::now();
+    let size_mib = std::fs::metadata(model).map(|m| m.len() / (1024 * 1024));
     match nyren_detect::llama::LlamaJudge::load(cfg) {
         Ok(j) => {
-            eprintln!(
-                "nyrend: model {} loaded in {} ms, threshold {}",
-                j.name(),
-                t.elapsed().as_millis(),
-                j.threshold()
-            );
+            match size_mib {
+                Ok(mib) => eprintln!(
+                    "nyrend: model {} ({mib} MiB) loaded in {} ms, threshold {}",
+                    j.name(),
+                    t.elapsed().as_millis(),
+                    j.threshold()
+                ),
+                Err(_) => eprintln!(
+                    "nyrend: model {} loaded in {} ms, threshold {}",
+                    j.name(),
+                    t.elapsed().as_millis(),
+                    j.threshold()
+                ),
+            }
             Some(Box::new(j))
         }
         Err(e) => {

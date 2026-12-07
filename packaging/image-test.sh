@@ -35,14 +35,35 @@ qemu_pid=$!
 ssh_vm() { ssh -q -i "$work/key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 tester@127.0.0.1 "$@"; }
 for _ in $(seq 60); do ssh_vm true 2>/dev/null && break; sleep 5; done
 
-ssh_vm 'set -x; cloud-init status --wait; cat /proc/cmdline; cat /sys/kernel/security/lsm; echo; cat /etc/machine-id;
-  ls -l /var/lib/nyren; sleep 5; systemctl is-active nyrend; sudo journalctl -b -u nyrend --no-pager | grep -E "systemd\\[|nyrend: " | head -n 60' | tee "$work/result.txt"
-grep -qx active "$work/result.txt"
-grep -q attached "$work/result.txt"
+ssh_vm 'set -x; cloud-init status --wait; echo "cloud-init rc=$?"; cat /proc/cmdline; cat /sys/kernel/security/lsm; echo;
+  cat /etc/machine-id; ls -l /var/lib/nyren; grep "^NYREND_ARGS=" /etc/nyren/nyrend.env; sleep 5; systemctl is-active nyrend;
+  id=$(systemctl show -p InvocationID --value nyrend); sudo journalctl -b -u nyrend --no-pager | grep -E "systemd\\[|nyrend: " | head -n 60;
+  echo "== this run of nyrend"; sudo journalctl -b "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat | grep -E "^nyrend: " | sed "s/^/run: /";
+  [ "$(systemctl show -p InvocationID --value nyrend)" = "$id" ] && echo "same run"' | tee "$work/result.txt"
+# What the image promises: the daemon of this tree, the strict profile, the bpf LSM active, self-protection off
+# (as install.sh without --self-protect), its hooks attached, and the default model under its own file name.
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n1)
+model_url=${MODEL_URL:-$(sed -n 's/^default_model=//p' "$root/packaging/install.sh")}
+# The file name install.sh gives the model.
+model_name=${model_url%%[?#]*}
+model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
+case "$model_name" in ''|.*) model_name=model.gguf ;; *.gguf) ;; *) model_name=$model_name.gguf ;; esac
+threshold=${EXPECT_THRESHOLD:-0.9}
+expect() { grep -qE "$1" "$work/result.txt" || { echo "image-test: expected $2" >&2; exit 1; }; }
+expect '^cloud-init rc=0$' "cloud-init to finish without errors"
+expect '^active$' "nyrend active"
+expect '^same run$' "nyrend to stay up through its start"
+expect '^[a-z,]*(^|,)bpf(,|$)' "bpf in the active LSM list"
+expect "^run: nyrend: version ${version//./\\.}\$" "nyrend $version"
+expect '^run: nyrend: profile strict ' "the strict profile"
+expect '^NYREND_ARGS=$' "empty NYREND_ARGS (no --enforce)"
+expect '^run: nyrend: enforce=false$' "self-protection off"
+expect '^run: nyrend: attached .*lsm/task_kill' "the hooks attached"
 # An image built with NYREN_LLAMA=0 has no model runtime; any other must load its model.
 if [ "${NYREN_LLAMA:-1}" = 0 ]; then
-  grep -q "built without the llama feature" "$work/result.txt"
+  expect "^run: nyrend: .*built without the llama feature" "no model runtime"
 else
-  grep -q "nyrend: model .* loaded" "$work/result.txt"
+  expect "^run: nyrend: model ${model_name//./\\.} loaded in [0-9]+ ms, threshold ${threshold//./\\.}\$" "model $model_name at threshold $threshold"
 fi
 echo "image-test: first boot OK"

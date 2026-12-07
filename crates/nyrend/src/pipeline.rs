@@ -122,13 +122,19 @@ fn tamper_rule() -> crate::profile::Rule {
     }
 }
 
-fn signal(pid: u32, sig: i32) -> bool {
-    // SAFETY: kill(2) takes plain integers.
-    unsafe { libc::kill(pid as i32, sig) == 0 }
+/// Which identity a gated pre-verdict release matches (see [`Out::resume_gated`]).
+enum Who {
+    /// A verdict for a specific candidate: release only a hold with this exact start.
+    Verdict(Option<u64>),
+    /// Expiry/shutdown: release the pid's hold by its own identity.
+    SelfId,
 }
 
 fn alive(pid: u32) -> bool {
-    signal(pid, 0)
+    // A liveness read (no signal): the kernel keeps /proc/<pid> while the task exists (a zombie
+    // included — callers pair this with `zombie`). Kept a read so the one owner module holds
+    // every actual signal.
+    std::path::Path::new("/proc").join(pid.to_string()).exists()
 }
 
 /// Units and cgroups never paused (nyrend itself, Boat's agent, ssh, tailscale, systemd).
@@ -264,8 +270,10 @@ struct Out {
     frozen: Mutex<HashSet<u32>>,
     /// Process trees (window roots) with a candidate before the model or an open incident.
     trees: Mutex<HashMap<String, Tree>>,
-    /// Candidates paused until the model decides, with the time they were paused.
-    holds: Mutex<HashMap<u32, std::time::Instant>>,
+    /// Pre-verdict holds, behind their OWN lock (the owner `contain::Preverdict`), independent of
+    /// `contain` so a candidate is stopped promptly even while a verdict's systemctl call holds
+    /// the executor lock. Lock order is ALWAYS `contain` then `preverdict`, never the reverse.
+    preverdict: Mutex<contain::Preverdict>,
     /// Per candidate pid: when each stage happened (monotonic ns), for `timings`.
     stamps: Mutex<HashMap<u32, Stamps>>,
     /// Candidate pids in a core system unit, with that unit.
@@ -318,8 +326,10 @@ enum Held {
     /// A unit's cgroup directory and its inode at the freeze: a unit stopped or restarted
     /// gets a new (or no) cgroup.
     Unit(PathBuf, u64),
-    /// A pid and, when known, its start time: a reused pid is another process.
-    Pid(u32, Option<u64>),
+    /// One or more SIGSTOP'd pids, each with its start time when known (a reused pid is
+    /// another process). `[0]` is the original target; later entries are siblings absorbed
+    /// into this incident while it was open (pid-only mode, where no cgroup covers them).
+    Pid(Vec<(u32, Option<u64>)>),
     Nothing,
 }
 
@@ -336,7 +346,7 @@ impl Incident {
                     Err(_) => Held::Nothing,
                 }
             }
-            (true, None, Some(pid)) if pid > 0 => Held::Pid(pid as u32, target.start),
+            (true, None, Some(pid)) if pid > 0 => Held::Pid(vec![(pid as u32, target.start)]),
             _ => Held::Nothing,
         };
         let pid = target.pid.filter(|p| *p > 0).map(|p| p as u32);
@@ -363,6 +373,47 @@ impl Incident {
         self.pid.is_some_and(alive) || self.last.get().elapsed() < DRY_RUN_WINDOW
     }
 
+    /// This incident holds its processes by pid (SIGSTOP), not through a unit's cgroup: a
+    /// later related process is not covered by any freeze, so it must be held on its own pid.
+    fn pid_hold(&self) -> bool {
+        matches!(self.held, Held::Pid(_))
+    }
+
+    /// The candidate `(pid, start)` is already one of this incident's held pids — the SAME
+    /// process, not just the same pid number. A pid reused since (different start) is NOT held,
+    /// so it is adopted fresh rather than skipped.
+    fn held_pid(&self, pid: u32, start: Option<u64>) -> bool {
+        matches!(&self.held, Held::Pid(pids)
+            if pids.iter().any(|(p, s)| *p == pid && *s == start && same_process(pid, *s)))
+    }
+
+    /// Live held pids: the primary and absorbed siblings whose process is still present.
+    fn live_held(&self) -> usize {
+        match &self.held {
+            Held::Pid(pids) => pids
+                .iter()
+                .filter(|(p, s)| same_process(*p, *s) && alive(*p))
+                .count(),
+            _ => 0,
+        }
+    }
+
+    /// Records a sibling absorbed into a pid-only incident, so this incident's tamper re-assert
+    /// covers its pid too (the executor already holds it under the same id). Exited or recycled
+    /// entries are dropped first, so the list stays bounded by the live count and a reused pid
+    /// cannot linger as a stale "held" entry.
+    fn absorb_pid(&mut self, pid: u32, start: Option<u64>) {
+        if let Held::Pid(pids) = &mut self.held {
+            pids.retain(|(p, s)| same_process(*p, *s) && alive(*p));
+            if !pids.iter().any(|(p, _)| *p == pid) {
+                pids.push((pid, start));
+            }
+        }
+        if !self.members.contains(&pid) {
+            self.members.push(pid);
+        }
+    }
+
     /// Something of it is still frozen: the same unit instance with its cgroup frozen, or
     /// the stopped pid.
     fn frozen(&self) -> bool {
@@ -371,13 +422,14 @@ impl Incident {
                 fs::metadata(dir).is_ok_and(|m| m.ino() == *ino)
                     && fs::read_to_string(dir.join("cgroup.freeze")).is_ok_and(|f| f.trim() == "1")
             }
-            Held::Pid(pid, start) => {
+            // Still frozen while ANY held pid (the target or an absorbed sibling) is stopped.
+            Held::Pid(pids) => pids.iter().any(|(pid, start)| {
                 same_process(*pid, *start)
                     && fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
                         s.rsplit_once(") ")
                             .is_some_and(|(_, rest)| rest.starts_with('T') || rest.starts_with('t'))
                     })
-            }
+            }),
             Held::Nothing => false,
         }
     }
@@ -411,13 +463,15 @@ impl Incident {
                     (!now.starts_with(dir)).then(|| Undone::MovedOut(dir.clone(), pid))
                 })
             }
-            Held::Pid(pid, start) => {
+            // The first held pid (target or absorbed sibling) that is the same process but
+            // running again: someone resumed our SIGSTOP. One per tick; the next catches the rest.
+            Held::Pid(pids) => pids.iter().find_map(|(pid, start)| {
                 if !same_process(*pid, *start) {
                     return None;
                 }
                 let state = proc_state(*pid)?;
                 (!matches!(state, 'T' | 't' | 'Z' | 'X')).then_some(Undone::Resumed(*pid))
-            }
+            }),
             Held::Nothing => None,
         }
     }
@@ -443,17 +497,14 @@ impl Undone {
         }
     }
 
-    fn redo(&self) -> std::io::Result<()> {
+    /// Re-asserts through the contain owner, which re-freezes/re-stops ONLY while the executor
+    /// still holds `incident` (checked under the executor lock, atomic with the write/signal), so
+    /// a control-plane Thaw in the reconcile gap is never undone. `Ok(false)` = no longer held.
+    fn redo(&self, c: &CrateContain, incident: &str) -> std::io::Result<bool> {
         match self {
-            Undone::Thawed(d) => fs::write(d.join("cgroup.freeze"), "1"),
-            Undone::MovedOut(d, pid) => fs::write(d.join("cgroup.procs"), pid.to_string()),
-            Undone::Resumed(pid) => {
-                if signal(*pid, libc::SIGSTOP) {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            }
+            Undone::Thawed(d) => c.reassert_freeze(incident, d),
+            Undone::MovedOut(d, pid) => c.reassert_move(incident, d, *pid as i32),
+            Undone::Resumed(pid) => c.reassert_stop(incident, *pid as i32),
         }
     }
 }
@@ -490,9 +541,14 @@ fn zombie(pid: u32) -> bool {
 impl Pipeline {
     /// Needs a tokio runtime when a control plane is set.
     pub fn new(opts: Options) -> Self {
-        let contain = Arc::new(Mutex::new(CrateContain::new(
+        // Take back the holds a previous run persisted, so a restart (upgrade, crash,
+        // `systemctl restart`) never orphans a stopped process or a frozen unit. Adopt-only and
+        // signal-free; the report drives the re-announce and the dropped/corrupt reporting below.
+        let (contain, reconcile) = CrateContain::restore(
             opts.profile.incident_hook.clone(),
-        )));
+            PathBuf::from("/var/lib/nyren/held.state"),
+        );
+        let contain = Arc::new(Mutex::new(contain));
         let evidence = Arc::new(Registry::new(
             &opts.profile.evidence,
             STORE_ROOT,
@@ -510,6 +566,7 @@ impl Pipeline {
             let mut cfg = Config::new(g.clone());
             cfg.evidence = Some(Arc::new(EvidenceAdapter(evidence.clone())));
             cfg.licence_key = opts.licence_key.clone();
+            cfg.status_path = Some(nyren_uplink::STATUS_PATH.into());
             if opts.licence_gate && opts.profile.licence_gate {
                 let timing = licence::Timing::from_env();
                 cfg.licence_every = timing.every;
@@ -552,7 +609,9 @@ impl Pipeline {
                 .unwrap_or_default(),
             frozen: Mutex::new(HashSet::new()),
             trees: Mutex::new(HashMap::new()),
-            holds: Mutex::new(HashMap::new()),
+            preverdict: Mutex::new(contain::Preverdict::new(
+                contain::Config::default().proc_root,
+            )),
             stamps: Mutex::new(HashMap::new()),
             hold: opts.hold.filter(|_| !opts.dry_run),
             core: Mutex::new(HashMap::new()),
@@ -604,6 +663,10 @@ impl Pipeline {
             None => eprintln!("nyrend: judge none: only rules and guards freeze"),
         }
         let judge = judge.map(|(tx, _)| tx);
+        // Take the re-adopted holds into the live bookkeeping (mark them held for verdicts +
+        // self-protection, rebuild their incidents) and re-announce them; report what was
+        // dropped or moved aside.
+        shared.reconcile_startup(reconcile);
         let counters = shared
             .uplink
             .as_ref()
@@ -924,6 +987,22 @@ impl Pipeline {
 
     /// The last heartbeat, marked `stopping`, before nyrend exits on request.
     pub async fn goodbye(&self) {
+        // Resume every pre-verdict hold no incident owns, so a restart never leaves a candidate
+        // that was mid-judgement SIGSTOP'd with no record for the next daemon. Count only the ones
+        // actually resumed ("released unjudged at shutdown"), so a restart can never be a silent
+        // way past judgement. Executor gate first, then the pre-verdict release (the one order).
+        let pids = self.shared.preverdict.lock().unwrap().pids();
+        let mut released = 0usize;
+        for pid in pids {
+            // Blocking (shutdown path) is fine; resume_gated is the one place both locks are taken.
+            if self.shared.resume_gated(pid, Who::SelfId, false) == Some(contain::Release::Resumed)
+            {
+                released += 1;
+            }
+        }
+        if released > 0 {
+            eprintln!("nyrend: released {released} pre-verdict hold(s) unjudged at shutdown");
+        }
         if let Some(u) = &self.shared.uplink {
             u.goodbye(Duration::from_secs(1)).await;
         }
@@ -947,6 +1026,13 @@ impl Pipeline {
         self.unit_cache.clear();
         self.shared.evidence.tick();
         self.shared.expire_holds();
+        // Re-check any holds that were pending at startup (target not yet stopped/frozen):
+        // adopt those now held, drop+report those past the window.
+        let pending = self.shared.contain.lock().unwrap().retry_pending();
+        if !pending.readopted.is_empty() || !pending.dropped.is_empty() || !pending.lost.is_empty()
+        {
+            self.shared.apply_reconcile(pending);
+        }
         let old = mono_ns().saturating_sub(300_000_000_000);
         self.shared
             .stamps
@@ -973,7 +1059,7 @@ impl Out {
             "{}; {unit} is a core system unit, not frozen on a model verdict",
             c.reason
         );
-        self.unhold(pid, true, "core system unit");
+        self.unhold(pid, true, c.target.start, "core system unit");
         let inc = self.next(true).1.unwrap_or_default();
         let detector = if verdict.is_some() {
             "model".to_owned()
@@ -997,7 +1083,7 @@ impl Out {
             "{}; the model is advisory: reported, not frozen (rules and guards decide)",
             c.reason
         );
-        self.unhold(pid, true, "model advisory");
+        self.unhold(pid, true, c.target.start, "model advisory");
         let inc = self.next(true).1.unwrap_or_default();
         let timings = self.timings(pid, "model", None);
         self.anomaly(c, &inc, false, &[verdict], "model", (timings, None));
@@ -1046,58 +1132,152 @@ impl Out {
         {
             return;
         }
-        if signal(pid, libc::SIGSTOP) {
-            self.stamp(pid, |t| t.hold = Some(mono_ns()));
-            self.holds
-                .lock()
-                .unwrap()
-                .insert(pid, std::time::Instant::now());
-            if self.print {
-                let ts = c
-                    .window
-                    .events
-                    .iter()
-                    .rev()
-                    .find(|e| e.proc.pid == pid)
-                    .map_or(0, |e| e.ts);
+        // The ONE place a candidate is SIGSTOP'd: the owner opens a pidfd, stops THROUGH it, then
+        // reads and records identity under the pin. Uses only the pre-verdict lock (never the
+        // executor lock), so a candidate is held promptly even while a verdict's systemctl call
+        // holds the executor. If it cannot hold (cap reached, or the pidfd/stop failed), the
+        // candidate is judged WITHOUT a hold and that is reported — never a bare-pid stop, never a
+        // hold without a pidfd.
+        use contain::PreHoldResult as R;
+        // Bind the result so the pre-verdict guard is dropped BEFORE the arms run (an arm that
+        // re-locks it must never run while the scrutinee guard is held).
+        let outcome = self
+            .preverdict
+            .lock()
+            .unwrap()
+            .hold(pid as i32, c.target.start);
+        match outcome {
+            R::Recycled => {
+                // The pid was reused since it was flagged: an innocent process was stopped. Let it
+                // go AT ONCE through the gate (resumed unless an incident holds that identity).
+                // try_only: this runs on the event-drain loop, so never block on the executor; if
+                // it is busy, expiry resumes the innocent instead.
+                match self.resume_gated(pid as i32, Who::SelfId, true) {
+                    Some(contain::Release::Resumed) => eprintln!(
+                        "nyrend: candidate pid {pid} ({}) was a recycled pid; stopped innocent released at once",
+                        c.target.comm
+                    ),
+                    Some(_) => eprintln!(
+                        "nyrend: candidate pid {pid} ({}) was a recycled pid held by an incident; left stopped",
+                        c.target.comm
+                    ),
+                    None => {
+                        // Executor busy (a StopUnit systemctl): back-date the hold so the next
+                        // expiry tick resumes this innocent as soon as the executor frees, rather
+                        // than waiting out the whole hold window.
+                        self.preverdict.lock().unwrap().mark_expireable(pid as i32);
+                        eprintln!(
+                            "nyrend: candidate pid {pid} ({}) was a recycled pid; release deferred (executor busy), expiry will resume it",
+                            c.target.comm
+                        );
+                    }
+                }
+            }
+            R::Held => {
+                self.stamp(pid, |t| t.hold = Some(mono_ns()));
+                if self.print {
+                    let ts = c
+                        .window
+                        .events
+                        .iter()
+                        .rev()
+                        .find(|e| e.proc.pid == pid)
+                        .map_or(0, |e| e.ts);
+                    eprintln!(
+                        "nyrend: hold pid {pid} ({}) event-to-hold {} us",
+                        c.target.comm,
+                        wall_ns().saturating_sub(ts) / 1000
+                    );
+                }
+            }
+            R::Already => {}
+            other => {
                 eprintln!(
-                    "nyrend: hold pid {pid} ({}) event-to-hold {} us",
+                    "nyrend: candidate pid {pid} ({}) judged WITHOUT a pre-verdict hold: {}",
                     c.target.comm,
-                    wall_ns().saturating_sub(ts) / 1000
+                    match other {
+                        R::AtCap => "pre-verdict hold cap reached",
+                        _ => "could not open a pidfd or stop failed (process gone or fd limit)",
+                    }
                 );
             }
         }
     }
 
-    /// Ends a hold. `resume` sends SIGCONT; false leaves the stop to whoever froze it next.
-    fn unhold(&self, pid: u32, resume: bool, why: &str) {
-        let Some(since) = self.holds.lock().unwrap().remove(&pid) else {
-            return;
+    /// The SOLE place both the executor lock (E) and the pre-verdict lock (P) are taken, in the
+    /// fixed order E-then-P. Every gated pre-verdict release routes through here, so the double
+    /// lock is written in exactly one reviewed function — a guard is never held across another
+    /// lock anywhere else (enforced textually by the `one_signal_owner` test). Holding E across
+    /// the P release closes the gate→SIGCONT TOCTOU (an incident can't adopt the pid in between).
+    ///
+    /// `try_only` uses `try_lock` on E for the event-drain paths (expiry, the recycled arm): if
+    /// the executor is busy (a StopUnit systemctl), it returns `None` and the caller defers — a
+    /// RESUME is delayed (the process stays stopped, fail-safe), never a new hold. The judge and
+    /// shutdown paths block.
+    fn resume_gated(&self, pid: i32, who: Who, try_only: bool) -> Option<contain::Release> {
+        let executor = if try_only {
+            self.contain.try_lock().ok()?
+        } else {
+            self.contain.lock().unwrap()
         };
-        if resume {
-            signal(pid, libc::SIGCONT);
+        let gated = !executor.holds_pid(pid);
+        let mut pv = self.preverdict.lock().unwrap();
+        let r = match who {
+            Who::Verdict(expect) => pv.release(pid, expect, gated),
+            Who::SelfId => pv.release_self(pid, gated),
+        };
+        drop(pv);
+        drop(executor);
+        Some(r)
+    }
+
+    /// Ends a pre-verdict hold; returns whether one in the caller's name was in effect. `resume`
+    /// requests SIGCONT; `expect_start` is the flagged candidate's start, so a late verdict for an
+    /// exited candidate never releases a hold a reused pid now carries. The actual SIGCONT fires
+    /// only if the executor does not hold this pid AND no pending record is waiting to adopt it
+    /// (via [`Out::resume_gated`] → `holds_pid`).
+    fn unhold(&self, pid: u32, resume: bool, expect_start: Option<u64>, why: &str) -> bool {
+        let r = if resume {
+            // Blocking E is fine on the verdict/judge path (already serialized through the executor).
+            self.resume_gated(pid as i32, Who::Verdict(expect_start), false)
+                .unwrap_or(contain::Release::Absent)
+        } else {
+            // No resume: just drop the hold, pre-verdict lock only, no executor gate needed.
+            self.preverdict
+                .lock()
+                .unwrap()
+                .release(pid as i32, expect_start, false)
+        };
+        if r != contain::Release::Absent {
+            eprintln!("nyrend: hold pid {pid} ended: {why}");
         }
-        eprintln!(
-            "nyrend: hold pid {pid} ended after {} ms: {why}",
-            since.elapsed().as_millis()
-        );
+        r != contain::Release::Absent
     }
 
     /// Holds without a verdict in time are resumed: a stuck model never leaves anything paused.
+    /// Each expired pid is gated against the executor before its SIGCONT (never resume a pid an
+    /// incident has adopted onto its own hold, or one a pending record is waiting to adopt).
     fn expire_holds(&self) {
         let Some(limit) = self.hold else {
             return;
         };
-        let expired: Vec<u32> = self
-            .holds
+        let expired = self
+            .preverdict
             .lock()
             .unwrap()
-            .iter()
-            .filter(|(_, t)| t.elapsed() >= limit)
-            .map(|(pid, _)| *pid)
-            .collect();
+            .expired(limit, std::time::Instant::now());
         for pid in expired {
-            self.unhold(pid, true, "no verdict in time");
+            // Expiry runs inline on the event-drain loop, so it must NEVER block on the executor
+            // lock (a StopUnit systemctl can hold it for seconds). try_only: if the executor is
+            // busy, stop this tick — the process stays stopped (fail-safe) and the next tick
+            // retries. release by the hold's OWN identity.
+            match self.resume_gated(pid, Who::SelfId, true) {
+                Some(r) if r != contain::Release::Absent => {
+                    eprintln!("nyrend: hold pid {pid} ended: no verdict in time");
+                }
+                Some(_) => {}
+                None => break, // executor busy; retry next tick
+            }
         }
     }
 
@@ -1243,11 +1423,102 @@ impl Out {
         }
     }
 
+    /// At most this many pids held under one pid-only incident (the primary plus absorbed
+    /// siblings): a bound on fds and on the sequential wait a kill/stop_unit holds the executor
+    /// mutex for, so a flood of same-group processes cannot exhaust fds or stall other verdicts.
+    const MAX_HELD_PER_INCIDENT: usize = 256;
+
+    /// Holds a related process on its own pid under a pid-only incident (SIGSTOP via the
+    /// shared executor, so the incident's thaw/kill/stop_unit reach it). Returns Ok(()) if it
+    /// is now held, or Err(gone) where `gone` is true when the incident is no longer in the
+    /// executor (so the tree entry is stale and should be dropped).
+    fn hold_sibling(&self, c: &Candidate, inc: &str) -> Result<(), bool> {
+        // Always pid-only: the group it joins is contained per-process, whatever unit it names.
+        // Pass the start time captured when the candidate was enriched (not one re-read now,
+        // which a pid reused since would supply); with it the executor binds to this exact
+        // process, and without it `hold_also` falls back to a fresh comm check at hold time.
+        let target = Target {
+            pid: Some(c.target.pid as i32),
+            comm: Some(c.target.comm.clone()),
+            unit: None,
+            start: c.target.start,
+        };
+        match self.contain.lock().unwrap().hold_also(inc, &target) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let gone = e.contains("not frozen by us");
+                eprintln!(
+                    "nyrend: related pid {} not held on its own pid ({e}); resuming it",
+                    c.target.pid
+                );
+                Err(gone)
+            }
+        }
+    }
+
     /// A later candidate in a tree with an open incident goes up as part of that incident.
     fn related(&self, c: &Candidate, inc: &str) {
-        // Its tree's freeze (a unit's cgroup) holds it now, or it was a pid freeze of the
-        // parent alone: either way our pause ends here.
-        self.unhold(c.target.pid, true, "attached to an incident");
+        // In unit mode the incident's cgroup already holds this process, so we resume our
+        // pre-verdict SIGSTOP. In pid-only mode nothing but that SIGSTOP holds it, so resuming
+        // it would let a second process run unjudged (the gap): freeze it on its own pid under
+        // the same incident instead, and record it so thaw/kill/stop_unit and tamper re-assert
+        // cover every held pid. Only a process in the same recorded group (window root) reaches
+        // here, which is what the incident is allowed to absorb.
+        // `adopt`: this is a pid-only incident with room for another process. `already`: this
+        // pid is one the incident already holds (a duplicate candidate, or one kept past the
+        // cap) — it stays SIGSTOP'd and must never be resumed. `live_held` (not the ever-growing
+        // member list) feeds the cap, so exited siblings free their slot.
+        let (adopt, already) = match self.trees.lock().unwrap().get(&c.window.root) {
+            Some(Tree::Open(i)) if i.id == inc && i.pid_hold() => {
+                let already = i.held_pid(c.target.pid, c.target.start);
+                (
+                    i.live_held() < Self::MAX_HELD_PER_INCIDENT || already,
+                    already,
+                )
+            }
+            _ => (false, false),
+        };
+        // Resume our pre-verdict stop unless the incident holds (or now adopts) this pid. The
+        // pre-verdict hold stays in place (keeping the SIGSTOP) through the adoption; we release
+        // it exactly once at the end. A fresh candidate is far younger than the hold-expiry
+        // window, so expiry cannot race the adoption, and the executor's release gate would skip
+        // it anyway once it is adopted.
+        let mut resume = !adopt;
+        if adopt && !already {
+            match self.hold_sibling(c, inc) {
+                Ok(()) => {
+                    if let Some(Tree::Open(i)) = self.trees.lock().unwrap().get_mut(&c.window.root)
+                        && i.id == inc
+                    {
+                        i.absorb_pid(c.target.pid, c.target.start);
+                    }
+                }
+                Err(gone) => {
+                    // The incident vanished from the executor (a verdict landed first): drop the
+                    // stale tree entry so the next process in this group opens a fresh incident.
+                    if gone {
+                        let mut trees = self.trees.lock().unwrap();
+                        if matches!(trees.get(&c.window.root), Some(Tree::Open(i)) if i.id == inc) {
+                            trees.remove(&c.window.root);
+                        }
+                    }
+                    resume = true;
+                }
+            }
+        }
+        // One owner-gated release: SIGCONT (through the pre-verdict pidfd) only when we did NOT
+        // adopt it, and never if an incident now holds this pid — so nothing is left stopped with
+        // nothing to thaw it, and nothing adopted is resumed out from under its hold.
+        self.unhold(
+            c.target.pid,
+            resume,
+            c.target.start,
+            if resume {
+                "not absorbed into the incident"
+            } else {
+                "adopted into the incident"
+            },
+        );
         if self.print {
             println!(
                 "related rule={} pid={} incident={inc}",
@@ -1268,6 +1539,157 @@ impl Out {
             thawable: None,
             actor: None,
             reason: None,
+            fp_check: None,
+            validated: None,
+        };
+        self.send(Some(inc), EventBody::Contained(contained), true);
+    }
+
+    /// Brings the holds a previous run persisted (taken back by the executor at startup) into
+    /// the live bookkeeping: marks each held in the uplink so a control-plane verdict routes to
+    /// it and self-protection re-asserts it, rebuilds its incident (primary + any siblings)
+    /// under a synthetic root, and re-announces it with a `contained`/"readopted" event so the
+    /// control plane re-sends its decision for an incident it resolved while we were down. What
+    /// could not be taken back (gone, reused, recreated, present but not held) or a corrupt file
+    /// is reported, never signalled.
+    fn reconcile_startup(&self, report: contain::Reconcile) {
+        self.apply_reconcile(report);
+    }
+
+    /// Brings a reconcile delta (from startup or from a tick's pending retry) into the live
+    /// bookkeeping: mark each re-adopted incident held, rebuild its incident, re-announce it;
+    /// report incidents whose holds were lost at a reboot; log dropped/unreadable records.
+    fn apply_reconcile(&self, report: contain::Reconcile) {
+        if let Some(aside) = &report.moved_aside {
+            eprintln!(
+                "nyrend: held-state file unreadable, moved to {}; no holds re-adopted from it",
+                aside.display()
+            );
+        }
+        if report.dropped_lines > 0 {
+            eprintln!(
+                "nyrend: {} unparseable held-state line(s) dropped",
+                report.dropped_lines
+            );
+        }
+        for d in &report.dropped {
+            eprintln!("nyrend: held record not re-adopted: {d}");
+        }
+        for inc in &report.lost_at_reboot {
+            // The hold died at a reboot; tell the control plane so it marks the incident's
+            // containment lost (operator-driven — it is never auto-re-frozen by name).
+            self.hold_lost_event(
+                inc,
+                "containment lost at reboot; target may be running again",
+            );
+            eprintln!("nyrend: hold for incident {inc} was lost at a reboot; reported");
+        }
+        for inc in &report.lost {
+            // The hold could not be re-established (record dropped: target gone/reused, or never
+            // reached the held state within the window). Never drop it silently — report it so
+            // the control plane learns containment is gone rather than it vanishing quietly.
+            self.hold_lost_event(
+                inc,
+                "containment could not be re-established after a restart",
+            );
+            eprintln!("nyrend: hold for incident {inc} could not be re-established; reported");
+        }
+        for inc in &report.sibling_lost {
+            // The incident's primary survived, but a sibling hold could not be re-adopted (e.g. an
+            // admin resumed it while the daemon was down). Report it against the still-open
+            // incident so the control plane knows that sibling is no longer contained — it would
+            // otherwise run uncovered, since it never re-enters the incident's held set.
+            self.hold_lost_event(
+                inc,
+                "a sibling hold could not be re-established after a restart",
+            );
+            eprintln!(
+                "nyrend: a sibling of held incident {inc} could not be re-established; reported"
+            );
+        }
+        for r in &report.readopted {
+            let Some(primary) = r.targets.first() else {
+                continue;
+            };
+            // Re-check the executor STILL holds this incident: a control-plane Thaw can land in the
+            // gap between the executor adopting it (restore at startup, or retry_pending in a tick)
+            // and this bookkeeping. If it was thawed meanwhile, do NOT re-mark it held or re-open
+            // it — otherwise tamper re-assert would re-stop a process the executor no longer holds,
+            // and a later verdict would be refused ("not frozen by us"). The thaw already handled
+            // it correctly.
+            if !self.contain.lock().unwrap().holds_incident(&r.incident) {
+                eprintln!(
+                    "nyrend: incident {} was thawed during reconcile; not re-marked",
+                    r.incident
+                );
+                continue;
+            }
+            if let Some(u) = &self.uplink {
+                u.mark_held(&r.incident);
+            }
+            // contain::Target and the uplink Target are distinct structs with the same fields.
+            let primary = Target {
+                pid: primary.pid,
+                comm: primary.comm.clone(),
+                unit: primary.unit.clone(),
+                start: primary.start,
+            };
+            let root = format!("readopted:{}", r.incident);
+            self.open(&root, &r.incident, &primary, true);
+            // Absorbed siblings (pid-only) rejoin the same incident, so tamper re-assert covers
+            // every held pid.
+            if let Some(Tree::Open(inc)) = self.trees.lock().unwrap().get_mut(&root) {
+                for t in r.targets.iter().skip(1) {
+                    if let Some(pid) = t.pid.filter(|p| *p > 0) {
+                        inc.absorb_pid(pid as u32, t.start);
+                    }
+                }
+            }
+            self.readopted_event(&r.incident, &primary);
+            eprintln!(
+                "nyrend: re-adopted held incident {} across a restart",
+                r.incident
+            );
+        }
+    }
+
+    /// Re-announces a re-adopted hold to the control plane, reusing the existing `contained`
+    /// event (a new `readopted` action, no host detail beyond what `contained` already carries),
+    /// so an old control plane accepts it and a current one can re-send its recorded decision.
+    fn readopted_event(&self, inc: &str, target: &Target) {
+        let what = match (&target.unit, target.pid) {
+            (Some(u), _) => u.clone(),
+            (None, Some(pid)) => format!("pid {pid}"),
+            _ => "held target".into(),
+        };
+        let contained = Contained {
+            action: "readopted".into(),
+            target: what,
+            trace: None,
+            timings: None,
+            // A re-announce does not assert a thaw policy — it only says the hold still stands,
+            // so the control plane re-sends the decision it recorded (whatever its thawability).
+            thawable: None,
+            actor: Some("vm".into()),
+            reason: Some("held across a daemon restart; re-adopted and re-announced".into()),
+            fp_check: None,
+            validated: None,
+        };
+        self.send(Some(inc), EventBody::Contained(contained), true);
+    }
+
+    /// Tells the control plane a hold was lost at a reboot (the target is running again), reusing
+    /// the existing `contained` event with a `hold_lost` action. The control plane keeps the
+    /// incident open and marks its containment lost; it is never treated as resolved.
+    fn hold_lost_event(&self, inc: &str, reason: &str) {
+        let contained = Contained {
+            action: "hold_lost".into(),
+            target: "held target".into(),
+            trace: None,
+            timings: None,
+            thawable: None,
+            actor: Some("vm".into()),
+            reason: Some(reason.into()),
             fp_check: None,
             validated: None,
         };
@@ -1433,8 +1855,18 @@ impl Out {
             let (action, reason) = if kill_switch {
                 ("undone", format!("{what}; kill switch set, not re-frozen"))
             } else {
-                match u.redo() {
-                    Ok(()) => ("refreeze", format!("{what}; re-frozen")),
+                // Re-assert under the executor lock; the owner skips it if the incident is no
+                // longer held (e.g. a control-plane Thaw landed in the reconcile gap).
+                let r = {
+                    let c = self.contain.lock().unwrap();
+                    u.redo(&c, &inc)
+                };
+                match r {
+                    Ok(true) => ("refreeze", format!("{what}; re-frozen")),
+                    Ok(false) => (
+                        "undone",
+                        format!("{what}; incident no longer held (thawed), not re-frozen"),
+                    ),
                     Err(e) => ("refreeze_failed", format!("{what}; re-freeze failed: {e}")),
                 }
             };
@@ -1651,7 +2083,7 @@ fn start_judge(
             }
             // The tree's candidate goes no further: the next one that waited on it is judged.
             let pass = |c: &Candidate, why: &str| {
-                out.unhold(c.target.pid, true, why);
+                out.unhold(c.target.pid, true, c.target.start, why);
                 for w in out.release(&c.window.root) {
                     if let Some(w) = out.enter(w) {
                         out.stamp(w.target.pid, |t| t.queued = Some(mono_ns()));
@@ -1771,10 +2203,15 @@ fn start_judge(
                             // freeze is a SIGSTOP of its own, so ours must not resume it. But if
                             // containment was refused (a protected process), resume our pre-verdict
                             // SIGSTOP rather than leave it stopped with nothing to thaw it.
-                            out.unhold(pid, target.unit.is_some() || !r.1, "malicious, contained");
+                            out.unhold(
+                                pid,
+                                target.unit.is_some() || !r.1,
+                                c.target.start,
+                                "malicious, contained",
+                            );
                             r
                         } else {
-                            out.unhold(pid, false, "exited before the verdict");
+                            out.unhold(pid, false, c.target.start, "exited before the verdict");
                             let what;
                             (target, what) = rest_of_tree(&out.cgroup_root, &c);
                             c.reason = format!(
@@ -1859,14 +2296,23 @@ fn load_judge(model: &std::path::Path, threshold: Option<f64>) -> Option<Box<dyn
         .map_or(String::new(), |n| n.to_string_lossy().into_owned());
     cfg.threshold = threshold.unwrap_or_else(|| decide::model_threshold(&file_name));
     let t = std::time::Instant::now();
+    let size_mib = std::fs::metadata(model).map(|m| m.len() / (1024 * 1024));
     match nyren_detect::llama::LlamaJudge::load(cfg) {
         Ok(j) => {
-            eprintln!(
-                "nyrend: model {} loaded in {} ms, threshold {}",
-                j.name(),
-                t.elapsed().as_millis(),
-                j.threshold()
-            );
+            match size_mib {
+                Ok(mib) => eprintln!(
+                    "nyrend: model {} ({mib} MiB) loaded in {} ms, threshold {}",
+                    j.name(),
+                    t.elapsed().as_millis(),
+                    j.threshold()
+                ),
+                Err(_) => eprintln!(
+                    "nyrend: model {} loaded in {} ms, threshold {}",
+                    j.name(),
+                    t.elapsed().as_millis(),
+                    j.threshold()
+                ),
+            }
             Some(Box::new(j))
         }
         Err(e) => {
@@ -1991,9 +2437,18 @@ fn print_event(ev: &Event) {
 
 /// Six random hex digits, fresh per daemon start.
 fn run_id() -> String {
+    // At least 128 bits of randomness: a run id must not collide with one a previous run
+    // persisted in a held record, or a stale pending incident could merge into a fresh incident
+    // that reused the id. The kernel uuid is 128 random bits; the fallback mixes the wall-clock
+    // nanoseconds with the pid (time + start, distinct per run) when /proc is unavailable.
     fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .map(|u| u.chars().filter(char::is_ascii_hexdigit).take(6).collect())
-        .unwrap_or_else(|_| format!("{:06x}", std::process::id() & 0xff_ffff))
+        .map(|u| u.chars().filter(char::is_ascii_hexdigit).take(32).collect())
+        .unwrap_or_else(|_| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            format!("{:032x}", nanos ^ ((std::process::id() as u128) << 96))
+        })
 }
 
 fn now() -> String {
@@ -2190,23 +2645,28 @@ mod tests {
         uplink: Option<Uplink>,
         fp: Option<fpcheck::FpCfg>,
     ) -> Out {
+        let cgroup_root: PathBuf = cgroup_root.into();
         Out {
             vm_id: "vm".into(),
             vm_short: "vm".into(),
             run: "run".into(),
             seq: Mutex::new((0, 0)),
             uplink,
-            contain: Arc::new(Mutex::new(CrateContain::default())),
+            // The executor shares the Out's cgroup root, so a unit freeze/reassert in a scratch
+            // cgroup tree is recognised (default `/proc` is kept for pid identity checks).
+            contain: Arc::new(Mutex::new(CrateContain::for_test(cgroup_root.clone()))),
             print: false,
             dry_run: false,
             mode: decide::Mode::RulesThenModel,
             frozen: Mutex::new(HashSet::new()),
             trees: Mutex::new(HashMap::new()),
-            holds: Mutex::new(HashMap::new()),
+            preverdict: Mutex::new(contain::Preverdict::new(
+                contain::Config::default().proc_root,
+            )),
             stamps: Mutex::new(HashMap::new()),
             hold: None,
             core: Mutex::new(HashMap::new()),
-            cgroup_root: cgroup_root.into(),
+            cgroup_root,
             sink: Some(Mutex::new(Vec::new())),
             fp,
             evidence: Arc::new(Registry::new(
@@ -2244,6 +2704,154 @@ mod tests {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// Runs `f` in a thread and fails (rather than stalling CI) if it does not finish in `secs` —
+    /// so a lock-order regression on a pre-verdict path that would deadlock is caught as a test
+    /// failure. Drives each path THROUGH THE PIPELINE (the level at which the locks are taken).
+    fn within<F: FnOnce() + Send + 'static>(secs: u64, f: F) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(secs)).is_ok(),
+            "pre-verdict path did not complete within {secs}s (deadlock?)"
+        );
+    }
+
+    fn out_holding() -> Arc<Out> {
+        let mut o = out_with("/nonexistent", None, None);
+        o.hold = Some(Duration::from_millis(1));
+        Arc::new(o)
+    }
+
+    /// The recycled arm (hold → gated release via resume_gated) must not deadlock on the
+    /// pre-verdict lock — the exact regression a prior round shipped.
+    #[test]
+    fn recycled_arm_runs_to_completion() {
+        let out = out_holding();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut c = candidate(pid);
+        c.target.start = Some(1); // deliberately wrong → Recycled → immediate gated release
+        let o = out.clone();
+        within(5, move || o.hold(&c));
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    /// Expiry (pre-verdict lock + executor gate via resume_gated) must run to completion.
+    #[test]
+    fn expiry_runs_to_completion() {
+        let out = out_holding();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut c = candidate(pid);
+        c.target.unit = None;
+        out.hold(&c);
+        std::thread::sleep(Duration::from_millis(5)); // past the 1ms hold window
+        let o = out.clone();
+        within(5, move || o.expire_holds());
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    /// Field 22 (start time) of `/proc/<pid>/stat`, counting from the last ')' so a comm with
+    /// spaces/parens can't fool it.
+    fn proc_start_of(pid: u32) -> Option<u64> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = &s[s.rfind(')')? + 1..];
+        after.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// Field 3 (state char) of `/proc/<pid>/stat`: 'T' is stopped, 'R'/'S' running/sleeping.
+    fn proc_state_of(pid: u32) -> Option<char> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let tail = &s[s.rfind(')')? + 1..];
+        tail.split_whitespace().next()?.chars().next()
+    }
+
+    /// Polls up to `secs` until `pid`'s state satisfies `want` on a DEFINITE read (an unreadable
+    /// `/proc` never counts). Used to confirm a real stop ('T') and a real resume (not 'T').
+    fn state_within(pid: u32, secs: u64, want: impl Fn(char) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if matches!(proc_state_of(pid), Some(s) if want(s)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A benign-verdict unhold (resume path through resume_gated) must run to completion AND
+    /// actually resume the child — it passes the real start so the identity-matched release fires.
+    #[test]
+    fn verdict_unhold_runs_to_completion() {
+        let out = out_holding();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = proc_start_of(pid);
+        let mut c = candidate(pid);
+        c.target.unit = None;
+        out.hold(&c);
+        // Establish the stop first, so the resume assertion proves a real stop→resume transition.
+        assert!(
+            state_within(pid, 2, |s| s == 'T'),
+            "the hold did not stop the child"
+        );
+        let o = out.clone();
+        within(5, move || {
+            assert!(
+                o.unhold(pid, true, start, "benign"),
+                "the hold should be released by its own candidate"
+            );
+        });
+        // And it must actually resume the child (a confirmed non-'T' read), not merely drop the hold.
+        assert!(
+            state_within(pid, 2, |s| s != 'T'),
+            "the child was not resumed (still stopped) after a benign verdict"
+        );
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    /// A control-plane Thaw landing AFTER the executor adopted an incident but BEFORE
+    /// apply_reconcile runs (the restore-vs-uplink / retry-vs-apply gap): the executor no longer
+    /// holds it, so apply_reconcile must skip it — no tree re-opened (so tamper re-assert cannot
+    /// re-stop a process the executor released), nothing left stuck.
+    #[test]
+    fn a_thaw_between_adopt_and_apply_is_not_re_marked_or_re_opened() {
+        let out = out();
+        // The executor (CrateContain::default) holds nothing, as if "i1" was just thawed.
+        let report = contain::Reconcile {
+            readopted: vec![contain::Readopted {
+                incident: "i1".into(),
+                targets: vec![contain::Target {
+                    pid: Some(424242),
+                    comm: Some("x".into()),
+                    unit: None,
+                    start: Some(1),
+                }],
+            }],
+            ..Default::default()
+        };
+        out.apply_reconcile(report);
+        assert!(
+            out.trees.lock().unwrap().is_empty(),
+            "a thawed incident must not be re-opened for reassert"
+        );
     }
 
     /// A guard freeze is followed by a `contained` carrying the model's verdict and its times.
@@ -2772,6 +3380,96 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A pid-only candidate (no unit) whose tree key is `root`.
+    fn pid_candidate(pid: u32, root: &str, start: Option<u64>) -> Candidate {
+        let mut c = candidate(pid);
+        c.target.comm = "sleep".into();
+        c.target.unit = None;
+        c.target.start = start;
+        c.window.root = root.into();
+        c
+    }
+
+    /// A pid-only incident that holds the primary must hold a later related process on ITS OWN
+    /// pid — not resume it — and a thaw of the incident must then resume every held pid. On the
+    /// unfixed daemon the sibling was resumed (left running, unjudged); this asserts it is held.
+    #[test]
+    fn a_related_process_in_pid_mode_is_held_then_thawed_with_the_incident() {
+        let mut primary = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut sibling = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (pp, sp) = (primary.id(), sibling.id());
+        let pstart = crate::enrich::proc_start(pp);
+        let sstart = crate::enrich::proc_start(sp);
+        let out = out();
+        let root = "pid:1234";
+        let ptarget = Target {
+            pid: Some(pp as i32),
+            comm: Some("sleep".into()),
+            unit: None,
+            start: pstart,
+        };
+        // Freeze the primary in the shared executor, then open its pid-only incident.
+        out.contain
+            .lock()
+            .unwrap()
+            .freeze("inc-sib", &ptarget)
+            .unwrap();
+        out.open(root, "inc-sib", &ptarget, true);
+        // SIGSTOP delivery is asynchronous: wait for the primary to actually be stopped, so the
+        // incident reads as live (frozen) when the related process arrives.
+        let deadline0 = std::time::Instant::now() + Duration::from_secs(2);
+        while !stopped(pp) && std::time::Instant::now() < deadline0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            stopped(pp),
+            "primary must be stopped before the sibling arrives"
+        );
+
+        // A related process arrives: absorbed, and held on its own pid.
+        assert!(out.enter(pid_candidate(sp, root, sstart)).is_none());
+        assert_eq!(related(&out), 1);
+        // SIGSTOP delivery is asynchronous: wait briefly for the stop to land.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stopped(sp) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            stopped(sp),
+            "the related process must be held, not left running"
+        );
+        // Recorded on the incident so tamper re-assert covers it.
+        match out.trees.lock().unwrap().get(root) {
+            Some(Tree::Open(i)) => assert!(
+                matches!(&i.held, Held::Pid(pids) if pids.iter().any(|(p, _)| *p == sp)),
+                "sibling pid not recorded on the incident",
+            ),
+            _ => panic!("incident gone"),
+        }
+
+        // Thawing the incident resumes both held pids.
+        out.contain
+            .lock()
+            .unwrap()
+            .act("inc-sib", nyren_uplink::Verdict::Thaw, None)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (stopped(pp) || stopped(sp)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!stopped(pp) && !stopped(sp), "thaw must resume both pids");
+        let _ = primary.kill();
+        let _ = sibling.kill();
+        let _ = primary.wait();
+        let _ = sibling.wait();
+    }
+
     /// A held unit whose freeze someone wrote back to 0 is re-frozen on the second tick that
     /// sees it, counted and reported; one the uplink no longer holds (thawed by a verdict) is not.
     /// A stopped pid seen running again is re-stopped only while it holds the process that was
@@ -2808,13 +3506,19 @@ mod tests {
         let dir = root.join("system.slice/harness-svc.service");
         fs::create_dir_all(&dir).unwrap();
         let out = out_at(&root);
-        fs::write(dir.join("cgroup.freeze"), "1").unwrap();
+        // Start thawed so the executor freeze actually writes "1" and records the hold (a knob
+        // already reading "1" would be treated as "frozen, not by us" and nothing held).
+        fs::write(dir.join("cgroup.freeze"), "0").unwrap();
         let unit = Target {
             pid: None,
             comm: None,
             unit: Some("harness-svc.service".into()),
             start: None,
         };
+        // Hold the incident in the executor: tamper re-assert only re-freezes an incident the
+        // owner still holds (a control-plane Thaw clears the hold and stops re-assertion).
+        out.contain.lock().unwrap().freeze("inc-1", &unit).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "1");
         out.open("unit:harness-svc.service", "inc-1", &unit, true);
 
         out.reassert(false);
@@ -2845,6 +3549,43 @@ mod tests {
         out.reassert(true);
         assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "0");
         assert_eq!(out.undone.load(Ordering::Relaxed), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tamper_reassert_skips_an_incident_the_executor_no_longer_holds() {
+        // A control-plane Thaw landed in the reconcile gap: the executor no longer holds the
+        // incident, but a tree is still open and the cgroup reads thawed. Tamper re-assert must
+        // NOT re-stop it — the owner refuses because the incident is not held.
+        let root = std::env::temp_dir().join(format!("nyrend-notheld-{}", std::process::id()));
+        let dir = root.join("system.slice/thawed-svc.service");
+        fs::create_dir_all(&dir).unwrap();
+        let out = out_at(&root);
+        fs::write(dir.join("cgroup.freeze"), "0").unwrap();
+        let unit = Target {
+            pid: None,
+            comm: None,
+            unit: Some("thawed-svc.service".into()),
+            start: None,
+        };
+        // Tree open, but the executor does NOT hold inc-2 (it was thawed).
+        out.open("unit:thawed-svc.service", "inc-2", &unit, true);
+        out.reassert(false);
+        out.reassert(false);
+        // Nothing re-frozen.
+        assert_eq!(
+            fs::read_to_string(dir.join("cgroup.freeze")).unwrap(),
+            "0",
+            "a not-held incident must not be re-frozen"
+        );
+        let sent = out.sink.as_ref().unwrap().lock().unwrap();
+        if let Some(EventBody::Contained(c)) = sent.last().map(|e| e.body.clone()) {
+            assert_ne!(
+                c.action, "refreeze",
+                "a not-held incident must not report a refreeze"
+            );
+        }
+        drop(sent);
         fs::remove_dir_all(&root).unwrap();
     }
 

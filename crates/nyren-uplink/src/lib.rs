@@ -26,9 +26,10 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-pub use contain::{Call, Containment, LocalContain, RecordingContain, Target, Verdict};
+pub use contain::{Call, Containment, RecordingContain, Target, Verdict};
 pub use ws::{
-    AGENT_VERSION_HEADER, DEAD_AFTER, MACHINE_ID_HEADER, PING_EVERY, Ws, tls_config, with_roots,
+    AGENT_VERSION_HEADER, DEAD_AFTER, MACHINE_ID_HEADER, PING_EVERY, Refused, Ws, tls_config,
+    with_roots,
 };
 
 use licence::{Gate, Transition};
@@ -64,6 +65,11 @@ pub struct Config {
     pub evidence: Option<Arc<dyn EvidenceSource>>,
     /// TLS for `wss://` and the gateway; `None`: [`tls_config`].
     pub tls: Option<Arc<rustls::ClientConfig>>,
+    /// One line on how the last connect went, rewritten when that changes: `<pid> accepted 0 -`,
+    /// `<pid> refused <http status> <reason>`, or `<pid> failed <http status or 0> <reason>` for
+    /// no answer, a 429 or a 5xx; the reason is one of a fixed set (never text from the network).
+    /// `None`: not written.
+    pub status_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -82,6 +88,7 @@ impl Config {
             backoff_max: Duration::from_secs(10),
             evidence: None,
             tls: None,
+            status_path: None,
         }
     }
 
@@ -168,6 +175,7 @@ struct Shared {
     link: watch::Sender<(bool, u64)>,
     evidence: Option<Arc<dyn EvidenceSource>>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    status_path: Option<PathBuf>,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -243,6 +251,7 @@ impl Uplink {
             link: watch::Sender::new((false, 0)),
             evidence: cfg.evidence,
             tls: cfg.tls,
+            status_path: cfg.status_path,
         });
         let task = tokio::spawn(run(shared.clone(), transport));
         Uplink { shared, task }
@@ -275,6 +284,13 @@ impl Uplink {
     /// The incident is still held: frozen here, with no successful thaw, kill or stop_unit since.
     pub fn holds(&self, incident_id: &str) -> bool {
         lock(&self.shared.frozen).contains(incident_id)
+    }
+
+    /// Marks an incident held without freezing anything: for a hold the executor took back from
+    /// a previous run at startup, so a control-plane verdict routes to it and self-protection
+    /// re-asserts it, exactly as if this run had frozen it.
+    pub fn mark_held(&self, incident_id: &str) {
+        lock(&self.shared.frozen).insert(incident_id.to_owned());
     }
 
     pub fn set_enforcing(&self, on: bool) {
@@ -564,19 +580,181 @@ impl FpPending {
 async fn run(shared: Arc<Shared>, transport: impl Transport) {
     let (min, max) = shared.backoff;
     let mut backoff = min;
+    let mut report = Report::new(shared.status_path.clone());
     loop {
         match transport.connect().await {
             Ok(conn) => {
                 backoff = min;
-                debug!("uplink connected");
+                report.connected();
                 let e = session(&shared, conn).await;
-                warn!("uplink disconnected: {e}");
+                report.disconnected(&e);
             }
-            Err(e) => debug!("uplink connect failed: {e}"),
+            Err(e) => report.failed(&e),
         }
         tokio::time::sleep(jitter(backoff)).await;
         backoff = (backoff * 2).min(max);
     }
+}
+
+/// Where nyrend writes how its last connect went (see [`Config::status_path`]); the installer
+/// reads it to tell an accepted machine from a refused one.
+pub const STATUS_PATH: &str = "/run/nyren/uplink-status";
+
+const UNREACHABLE: &str = "cannot reach the control plane (network, DNS, TLS or proxy)";
+
+/// A repeated connect failure or disconnect is logged at most this often; a new kind at once.
+const REPEAT_EVERY: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Link {
+    Accepted,
+    /// 401, 403, 409 and other answers about this machine or its key.
+    Refused(u16),
+    /// No answer, or a passing one (429, 5xx): the daemon retries. The status, if any.
+    Failed(u16),
+}
+
+/// The journal lines and the status file for the connect loop.
+struct Report {
+    path: Option<PathBuf>,
+    /// The state of the last connect, and the one the status file holds now.
+    last: Option<Link>,
+    written: Option<Link>,
+    /// The last failure, so a link that flaps between accepted and refused stays rate-limited.
+    failure_kind: Option<Link>,
+    failure: Quiet,
+    recovered: Quiet,
+    drop: Quiet,
+}
+
+/// Rate-limits one kind of line: the first at once, then at most every [`REPEAT_EVERY`].
+#[derive(Default)]
+struct Quiet {
+    said: Option<std::time::Instant>,
+    held: u32,
+}
+
+impl Quiet {
+    fn due(&mut self, fresh: bool) -> Option<u32> {
+        self.due_at(std::time::Instant::now(), fresh)
+    }
+
+    /// `Some(n)` when a line is due, with how many were held back since the last one.
+    fn due_at(&mut self, now: std::time::Instant, fresh: bool) -> Option<u32> {
+        if fresh || self.said.is_none_or(|t| now - t >= REPEAT_EVERY) {
+            self.said = Some(now);
+            Some(std::mem::take(&mut self.held))
+        } else {
+            self.held += 1;
+            None
+        }
+    }
+}
+
+fn since(held: u32) -> String {
+    match held {
+        0 => String::new(),
+        n => format!(" ({n} more since the last report)"),
+    }
+}
+
+impl Report {
+    fn new(path: Option<PathBuf>) -> Self {
+        Report {
+            path,
+            last: None,
+            written: None,
+            failure_kind: None,
+            failure: Quiet::default(),
+            recovered: Quiet::default(),
+            drop: Quiet::default(),
+        }
+    }
+
+    fn connected(&mut self) {
+        if self.last.as_ref().is_some_and(|l| *l != Link::Accepted)
+            && let Some(n) = self.recovered.due(false)
+        {
+            warn!("control plane accepted the connection{}", since(n));
+        }
+        self.set(Link::Accepted, "-");
+    }
+
+    fn disconnected(&mut self, e: &io::Error) {
+        if let Some(n) = self.drop.due(false) {
+            warn!("disconnected from the control plane: {e}{}", since(n));
+        }
+    }
+
+    fn failed(&mut self, e: &io::Error) {
+        let refused = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Refused>())
+            .copied();
+        let link = match refused {
+            Some(r) if r.status == 429 || r.status >= 500 => Link::Failed(r.status),
+            Some(r) => Link::Refused(r.status),
+            None => Link::Failed(0),
+        };
+        let fresh = self.failure_kind.as_ref() != Some(&link);
+        if let Some(n) = self.failure.due(fresh) {
+            match refused {
+                Some(r) => warn!("control plane refused the connection: {r}{}", since(n)),
+                None => warn!("cannot reach the control plane: {e}{}", since(n)),
+            }
+        }
+        let why = match refused {
+            Some(r) => r.to_string(),
+            None => UNREACHABLE.to_owned(),
+        };
+        self.failure_kind = Some(link.clone());
+        self.set(link, &why);
+    }
+
+    /// Rewrites the status file when it does not hold `link` yet; a failed write is retried at
+    /// the next connect.
+    fn set(&mut self, link: Link, why: &str) {
+        self.last = Some(link.clone());
+        if self.written.as_ref() == Some(&link) {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        let (state, status) = match link {
+            Link::Accepted => ("accepted", 0),
+            Link::Refused(s) => ("refused", s),
+            Link::Failed(s) => ("failed", s),
+        };
+        let line = format!("{} {state} {status} {why}\n", std::process::id());
+        match write_status(path, &line) {
+            Ok(()) => self.written = Some(link),
+            Err(e) => {
+                self.written = None;
+                debug!("uplink status {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+/// Atomically: a reader sees the old line or the new one. The directory is 0755, the file 0644.
+fn write_status(path: &std::path::Path, line: &str) -> io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(dir) = path.parent() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        b.mode(0o755);
+        b.create(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    o.mode(0o644);
+    o.open(&tmp)?.write_all(line.as_bytes())?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Uniform in `[d/2, d]`, so daemons cut off together do not come back together.
@@ -715,7 +893,7 @@ async fn read_lines(r: impl AsyncRead + Unpin, tx: mpsc::Sender<Vec<u8>>) -> io:
 fn on_line(shared: &Arc<Shared>, line: &[u8]) {
     match decode_line::<Down>(line) {
         Ok(Down::Licence(l)) => {
-            // nyrend installs no tracing subscriber: this line goes to the journal as is.
+            // Printed, not traced: nyrend's subscriber keeps only warnings and errors.
             eprintln!(
                 "nyrend: licence valid={} grace={} detail={}",
                 l.valid, l.grace, l.detail
@@ -826,7 +1004,7 @@ fn on_line(shared: &Arc<Shared>, line: &[u8]) {
                     }
                     shared.enqueue(Up::reply(&shared.vm_id, id, false, detail));
                 }
-                None => warn!("dropped an undecodable line from the control plane: {e}"),
+                None => warn!("dropped an undecodable line from the control plane"),
             }
         }
     }
@@ -844,5 +1022,67 @@ fn refused(incident_id: &str, code: ErrorCode, detail: String) -> Evidence {
         truncated: false,
         redactions: 0,
         budget: Budget::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_line_is_held_back_until_the_interval_or_a_new_kind() {
+        let t = std::time::Instant::now();
+        let mut q = Quiet::default();
+        assert_eq!(q.due_at(t, false), Some(0));
+        assert_eq!(q.due_at(t + Duration::from_secs(10), false), None);
+        assert_eq!(q.due_at(t + Duration::from_secs(20), false), None);
+        assert_eq!(q.due_at(t + REPEAT_EVERY, false), Some(2));
+        assert_eq!(q.due_at(t + REPEAT_EVERY, true), Some(0));
+    }
+
+    fn refused(status: u16) -> io::Error {
+        io::Error::other(Refused { status })
+    }
+
+    #[test]
+    fn a_link_flapping_between_accepted_and_refused_stays_rate_limited() {
+        let mut r = Report::new(None);
+        r.failed(&refused(409));
+        assert_eq!(r.failure.held, 0);
+        for _ in 0..5 {
+            r.connected();
+            r.failed(&refused(409));
+        }
+        assert_eq!(r.failure.held, 5);
+        assert_eq!(r.recovered.held, 4);
+        r.failed(&refused(401));
+        assert_eq!(r.failure.held, 0, "a new kind is logged at once");
+    }
+
+    #[test]
+    fn a_failed_status_write_is_retried_at_the_next_connect() {
+        let dir = std::env::temp_dir().join(format!("nyren-status-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("uplink-status");
+        let mut r = Report::new(Some(path.clone()));
+        r.failed(&refused(403));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(" refused 403 ")
+        );
+        // The directory turns into a file: the next write fails.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        r.connected();
+        assert_eq!(r.written, None);
+        std::fs::remove_file(&dir).unwrap();
+        r.connected();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(" accepted 0 -")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -42,7 +42,7 @@ fi
 [ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name" | sha256sum -c --quiet
 [ -s "$cache/LICENSE-2.0.txt" ] || curl -fsSL -o "$cache/LICENSE-2.0.txt" "$license_url"
 
-cp -r "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/profiles" "$stage/"
+cp -R "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/uninstall.sh" "$root/dist/profiles" "$stage/"
 mkdir "$stage/model"
 cp "$model_cache/$model_name" "$stage/model/$model_name"
 {
@@ -61,7 +61,7 @@ qemu-img resize "$work" 4G
 sudo LIBGUESTFS_BACKEND=direct virt-customize -a "$work" --no-network \
   --copy-in "$stage:/tmp" \
   --run-command 'growpart /dev/sda 1 && resize2fs /dev/sda1' \
-  --run-command "NYREN_NO_START=1 /tmp/image-stage/install.sh /tmp/image-stage/model/$model_name" \
+  --run-command "NYREN_NO_START=1 /tmp/image-stage/install.sh --skip-preflight --profile strict /tmp/image-stage/model/$model_name" \
   --run-command 'install -m 0644 /tmp/image-stage/LICENSE.granite /tmp/image-stage/NOTICE.granite /var/lib/nyren/' \
   --run-command 'install -m 0644 /tmp/image-stage/99-nyren-lsm.cfg /etc/default/grub.d/99-nyren-lsm.cfg && update-grub' \
   --run-command 'rm -rf /tmp/image-stage' \

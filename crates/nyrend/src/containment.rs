@@ -27,24 +27,94 @@ impl Default for CrateContain {
     }
 }
 
+/// Starts the one-at-a-time hook runner thread for `hook` (a thaw never overtakes its freeze).
+fn hook_tx(hook: Option<PathBuf>) -> Option<Sender<[String; 3]>> {
+    hook.map(|path| {
+        let (tx, rx) = channel::<[String; 3]>();
+        std::thread::spawn(move || {
+            for args in rx {
+                run_hook(&path, &args);
+            }
+        });
+        tx
+    })
+}
+
 impl CrateContain {
     /// `hook`: the profile's `incident_hook`, run after each freeze and verdict on a unit.
     pub fn new(hook: Option<PathBuf>) -> Self {
-        let hook = hook.map(|path| {
-            let (tx, rx) = channel::<[String; 3]>();
-            // One at a time, in order: a thaw never overtakes its freeze.
-            std::thread::spawn(move || {
-                for args in rx {
-                    run_hook(&path, &args);
-                }
-            });
-            tx
-        });
         let cfg = contain::Config::default();
         let cgroup_root = cfg.cgroup_root.clone();
         CrateContain {
             inner: contain::Contain::new(cfg),
-            hook,
+            hook: hook_tx(hook),
+            units: HashMap::new(),
+            cgroup_root,
+        }
+    }
+
+    /// Builds the executor and takes back the holds a previous run persisted at `state_path`
+    /// (adopt-only, signal-free — see [`contain::Contain::restore`]). Returns the reconcile
+    /// report so the daemon can rebuild its incident bookkeeping and re-announce each re-adopted
+    /// hold. Re-adopted unit incidents repopulate the hook's unit map so a later verdict's hook
+    /// still fires.
+    pub fn restore(hook: Option<PathBuf>, state_path: PathBuf) -> (Self, contain::Reconcile) {
+        let cfg = contain::Config::default();
+        let cgroup_root = cfg.cgroup_root.clone();
+        let (inner, report) = contain::Contain::restore(cfg, state_path);
+        let mut units = HashMap::new();
+        for r in &report.readopted {
+            if let Some(unit) = r.targets.first().and_then(|t| t.unit.clone()) {
+                units.insert(r.incident.clone(), unit);
+            }
+        }
+        (
+            CrateContain {
+                inner,
+                hook: hook_tx(hook),
+                units,
+                cgroup_root,
+            },
+            report,
+        )
+    }
+
+    /// Resumes/thaws every held and pending target and rewrites the state file (see
+    /// [`contain::Contain::release_all`]). For an operator teardown (`nyrend --release-all` /
+    /// uninstall.sh) only; a restart never calls it. Fires the thaw hook ONLY for a unit that was
+    /// actually released — an incident that FAILED to release is kept in the unit map so the
+    /// tamper owner keeps watching it and a rerun can retry. Returns the full result, including
+    /// the incidents that could not be released.
+    pub fn release_all(&mut self) -> contain::ReleaseAll {
+        let res = self.inner.release_all();
+        let failed: std::collections::HashSet<String> = res.failed.iter().cloned().collect();
+        for (incident, unit) in std::mem::take(&mut self.units) {
+            if failed.contains(incident.as_str()) {
+                self.units.insert(incident, unit);
+            } else {
+                self.notify("thaw", &unit, &incident);
+            }
+        }
+        res
+    }
+
+    /// Whether a persist has failed since start (so teardown can refuse to delete a stale file when
+    /// the on-disk set may not match what was released). Forwards [`contain::Contain::persist_failed`].
+    pub fn persist_failed(&self) -> bool {
+        self.inner.persist_failed()
+    }
+
+    /// A test executor rooted at `cgroup_root` (keeping the default `/proc`), so a unit freeze in
+    /// a scratch cgroup tree is recognised by [`unit_mode`]. Tests only.
+    #[cfg(test)]
+    pub(crate) fn for_test(cgroup_root: PathBuf) -> Self {
+        let cfg = contain::Config {
+            cgroup_root: cgroup_root.clone(),
+            ..contain::Config::default()
+        };
+        CrateContain {
+            inner: contain::Contain::new(cfg),
+            hook: None,
             units: HashMap::new(),
             cgroup_root,
         }
@@ -54,6 +124,59 @@ impl CrateContain {
         if let Some(tx) = &self.hook {
             let _ = tx.send([event.into(), unit.into(), incident.into()]);
         }
+    }
+
+    /// Whether an executor incident holds `pid` on its own pid (or a pending restart-record is
+    /// waiting to re-adopt it) — the resume gate the pipeline consults (under the executor lock)
+    /// before resuming a pre-verdict hold.
+    pub fn holds_pid(&self, pid: i32) -> bool {
+        self.inner.holds_pid(pid)
+    }
+
+    /// Whether the executor still holds `incident_id` (see [`contain::Contain::holds_incident`]).
+    pub fn holds_incident(&self, incident_id: &str) -> bool {
+        self.inner.holds_incident(incident_id)
+    }
+
+    /// Tamper re-assert, gated on the executor still holding the incident (see
+    /// [`contain::Contain::reassert_freeze`] etc.). Called under the executor lock.
+    pub fn reassert_freeze(&self, incident: &str, dir: &Path) -> std::io::Result<bool> {
+        self.inner.reassert_freeze(incident, dir)
+    }
+
+    pub fn reassert_move(&self, incident: &str, dir: &Path, pid: i32) -> std::io::Result<bool> {
+        self.inner.reassert_move(incident, dir, pid)
+    }
+
+    pub fn reassert_stop(&self, incident: &str, pid: i32) -> std::io::Result<bool> {
+        self.inner.reassert_stop(incident, pid)
+    }
+
+    /// Re-checks held records that were pending at startup (target not yet stopped/frozen),
+    /// adopting any now held and dropping any past the window. Called each daemon tick. Updates
+    /// the hook's unit map for a newly re-adopted unit. Returns the delta to act on and report.
+    pub fn retry_pending(&mut self) -> contain::Reconcile {
+        let report = self.inner.retry_pending(std::time::Instant::now());
+        for r in &report.readopted {
+            if let Some(unit) = r.targets.first().and_then(|t| t.unit.clone()) {
+                self.units.insert(r.incident.clone(), unit);
+            }
+        }
+        report
+    }
+
+    /// Absorbs a related process into an open PID-ONLY incident, holding it on its own pid
+    /// (see [`contain::Contain::hold_also`]). Always pid-only: the recorded group is contained
+    /// per-process, so a sibling's own unit is never used as a freeze scope here. The daemon
+    /// calls this on the local detection path only, never from the network.
+    pub fn hold_also(&mut self, incident_id: &str, t: &Target) -> Result<String, String> {
+        let t = contain::Target {
+            pid: t.pid,
+            comm: t.comm.clone(),
+            unit: None,
+            start: t.start,
+        };
+        self.inner.hold_also(incident_id, &t).map_err(|e| e.0)
     }
 }
 
@@ -84,7 +207,7 @@ fn run_hook(path: &Path, args: &[String; 3]) {
                 Some(status) if status.success() => return Ok(()),
                 Some(status) => return Err(status.to_string()),
                 None if start.elapsed() > HOOK_TIMEOUT => {
-                    let _ = child.kill();
+                    let _ = child.kill(); // one-owner-exempt: self-spawned hook child, not a contained target
                     let _ = child.wait();
                     return Err(format!("killed after {}s", HOOK_TIMEOUT.as_secs()));
                 }
@@ -160,9 +283,71 @@ impl Containment for CrateContain {
     }
 }
 
+/// Teardown consistency: restore RE-READS the state file after the pre-restore validator already
+/// read it, so a transient error / truncation between the two reads could make restore see less
+/// than was validated and silently release a short set. Compare what restore read to what the
+/// validator counted; any divergence is an `Err` so `--release-all` fails (non-zero) and uninstall
+/// keeps everything, instead of deleting recovery data. (The single-read refactor is v0.1.5.)
+pub(crate) fn restore_matches_validation(
+    validated_records: usize,
+    report: &contain::Reconcile,
+) -> Result<(), String> {
+    if let Some(aside) = &report.moved_aside {
+        return Err(format!(
+            "restore moved the state file aside to {} — it read corruption the pre-check did not",
+            aside.display()
+        ));
+    }
+    if report.dropped_lines > 0 {
+        return Err(format!(
+            "restore dropped {} line(s) the pre-check did not",
+            report.dropped_lines
+        ));
+    }
+    if report.records_loaded != validated_records {
+        return Err(format!(
+            "restore read {} record(s), the pre-check validated {}",
+            report.records_loaded, validated_records
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_matches_validation_catches_a_divergent_second_read() {
+        // Clean match: validator saw 2, restore read 2, nothing moved/dropped -> Ok.
+        let ok = contain::Reconcile {
+            records_loaded: 2,
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &ok).is_ok());
+        // Fewer records on restore's read than validated -> Err (the second read was short).
+        let fewer = contain::Reconcile {
+            records_loaded: 1,
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &fewer).is_err());
+        // Restore moved the file aside (its read hit corruption the pre-check did not) -> Err.
+        let aside = contain::Reconcile {
+            records_loaded: 0,
+            moved_aside: Some(std::path::PathBuf::from(
+                "/var/lib/nyren/held.state.corrupt",
+            )),
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &aside).is_err());
+        // Restore dropped a line the pre-check did not -> Err.
+        let dropped = contain::Reconcile {
+            records_loaded: 2,
+            dropped_lines: 1,
+            ..Default::default()
+        };
+        assert!(restore_matches_validation(2, &dropped).is_err());
+    }
 
     /// Unit (whole-cgroup) mode only when the unit has a cgroup directly under system.slice;
     /// a user manager, a login session scope, or any name without one falls back to pid-only.

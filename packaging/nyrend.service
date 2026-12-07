@@ -8,6 +8,13 @@ Type=simple
 User=root
 EnvironmentFile=/etc/nyren/nyrend.env
 EnvironmentFile=-/etc/nyren/licence.env
+# systemd creates /run/nyren (0755) before ExecStart and keeps it across a nyrend restart, so the
+# emergency kill switch `touch /run/nyren/disable-enforce` and the uplink status file always have a
+# directory to land in — /run is a tmpfs, so without this a rebooted host with no control plane
+# configured would have no /run/nyren until something created it by hand.
+RuntimeDirectory=nyren
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/local/bin/nyrend $NYREND_ARGS
 Restart=always
 RestartSec=2

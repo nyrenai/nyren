@@ -14,9 +14,27 @@ use std::{fs, thread};
 
 use contain::{Config, Contain, Target, Verdict};
 
+/// Waits (up to ~2s) until /proc/<pid>/comm settles to `comm`, i.e. the child has finished
+/// exec'ing. `freeze` reads comm and exe, which are not stable until then; waiting on that
+/// observable state — not on a fixed sleep — is what keeps these tests from racing exec.
+fn execed(pid: i32, comm: &str) -> bool {
+    for _ in 0..200 {
+        if fs::read_to_string(format!("/proc/{pid}/comm"))
+            .unwrap_or_default()
+            .trim_end()
+            == comm
+        {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 fn sleeper() -> (Child, i32) {
     let child = Command::new("sleep").arg("60").spawn().unwrap();
     let pid = child.id() as i32;
+    assert!(execed(pid, "sleep"), "sleep did not exec");
     (child, pid)
 }
 
@@ -159,6 +177,9 @@ fn a_core_binary_is_matched_by_its_inode() {
     symlink(&sleep, &sshd).unwrap();
     let mut child = Command::new(&sshd).arg("60").spawn().unwrap();
     let pid = child.id() as i32;
+    // Wait for the exec through the sshd-named link so comm is "sshd" and the exe link resolves
+    // before the freeze reads them (otherwise the check races the exec under load).
+    assert!(execed(pid, "sshd"), "sshd link did not exec");
 
     let mut c = Contain::new(Config {
         root: root.clone(),

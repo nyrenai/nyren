@@ -10,6 +10,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::{LogOptions, send_logs_to_tracing};
 
 use crate::judge::{Error, Judge, JudgeConfig, sentence_end, trim_summary};
 
@@ -26,6 +27,12 @@ pub struct LlamaJudge {
 impl LlamaJudge {
     /// Loads the model once; it lives for the rest of the process.
     pub fn load(cfg: JudgeConfig) -> Result<Self, Error> {
+        // llama.cpp is chatty: one model load prints ~2,500 INFO lines (tensor table, control
+        // tokens, timings) straight to stderr, burying nyrend's own startup lines in the journal.
+        // Route all of its logs through `tracing` instead, so the daemon's WARN-level subscriber
+        // keeps only llama warnings and errors; the one-line load summary the caller prints is what
+        // an operator sees. Process-global and set once per daemon (one judge is loaded).
+        send_logs_to_tracing(LogOptions::default().with_logs_enabled(true));
         let backend: &'static LlamaBackend = Box::leak(Box::new(LlamaBackend::init()?));
         let model: &'static LlamaModel = Box::leak(Box::new(LlamaModel::load_from_file(
             backend,

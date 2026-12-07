@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use rustls::ClientConfig;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -57,6 +58,40 @@ pub fn with_roots(roots: rustls::RootCertStore) -> Arc<ClientConfig> {
             .with_no_client_auth(),
     )
 }
+
+/// The control plane answered the upgrade with an HTTP status instead of switching protocols.
+/// Only the status is kept: what is reported says no more than the status does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub status: u16,
+}
+
+impl Refused {
+    /// What the status means for this machine, in plain words; one of a fixed set.
+    pub fn reason(&self) -> &'static str {
+        match self.status {
+            401 => "the licence key is missing or not recognised",
+            403 => {
+                "the licence key is not valid for this machine, or this machine id is registered to another organisation"
+            }
+            409 => {
+                "a connection with this machine id is already live: another VM with the same /etc/machine-id (a VM cloned from a template), or this VM's previous connection for a few seconds after a restart"
+            }
+            426 | 400 => "the address is not a nyren control plane uplink",
+            429 => "too many connection attempts; retrying",
+            s if s >= 500 => "the control plane is unavailable; retrying",
+            _ => "the control plane refused the connection",
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.reason())
+    }
+}
+
+impl std::error::Error for Refused {}
 
 pub struct Ws {
     pub url: String,
@@ -111,7 +146,12 @@ impl Transport for Ws {
                 Some(Connector::Rustls(self.tls.clone())),
             )
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|e| match e {
+                tungstenite::Error::Http(res) => io::Error::other(Refused {
+                    status: res.status().as_u16(),
+                }),
+                e => io::Error::other(e),
+            })?;
             let (ours, theirs) = tokio::io::duplex(2 * MAX_LINE);
             tokio::spawn(pump(ws, theirs, self.ping_every, self.dead_after));
             Ok(Box::new(ours) as Box<dyn Conn>)

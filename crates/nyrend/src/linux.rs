@@ -91,6 +91,121 @@ struct Args {
     /// Append enriched events as JSON lines to this file.
     #[arg(long)]
     record: Option<PathBuf>,
+    /// Thaw every held process (from the held-state file) and rewrite that file, then exit WITHOUT
+    /// starting the daemon. For uninstall.sh / an operator teardown so nothing is left frozen with
+    /// nothing to thaw it; a normal start never releases anything.
+    #[arg(long)]
+    release_all: bool,
+    /// With --release-all: proceed even when a set-aside (*.corrupt) state file is present. The
+    /// operator asserts they have checked that nothing is held; without it, teardown refuses while
+    /// such a file exists (holds may exist that nyrend no longer tracks).
+    #[arg(long)]
+    force: bool,
+}
+
+/// `nyrend --release-all`: restore the held set from the state file (adopt-only, signal-free) and thaw
+/// every incident, then exit. Never starts the daemon or loads eBPF. A restart does the restore but NOT
+/// this thaw, so a plain restart never releases a hold.
+fn release_all(force: bool) -> Result<()> {
+    // Teardown opens pidfds and writes cgroup knobs: it must run as root, or it could half-run
+    // and then report a success it did not achieve. SAFETY: geteuid() takes no arguments and
+    // cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        anyhow::bail!("nyrend --release-all must run as root");
+    }
+    let state = PathBuf::from("/var/lib/nyren/held.state");
+    // A set-aside (*.corrupt) state file means a prior load — this teardown's own detected-and-
+    // aborted first run, or any ordinary daemon start — moved a corrupt/unknown state file aside,
+    // so holds may exist that nyrend no longer tracks. Refuse (non-zero, delete nothing) so a rerun
+    // after a detected failure cannot validate the emptied file and strand those holds; --force
+    // (the operator having verified nothing is held) proceeds past it.
+    match contain::corrupt_aside(&state) {
+        Ok(Some(aside)) if !force => anyhow::bail!(
+            "nyrend --release-all: a set-aside state file {} is present — an earlier load moved a \
+             corrupt/unknown state file aside, so held processes may exist that nyrend no longer \
+             tracks. Refusing to release or let the state directory be removed. Investigate {}; if \
+             you have verified nothing is held, rerun with --force (or uninstall.sh --force).",
+            aside.display(),
+            aside.display()
+        ),
+        Ok(Some(aside)) => eprintln!(
+            "nyrend --release-all: --force: proceeding despite the set-aside state file {} (operator \
+             asserts nothing is held)",
+            aside.display()
+        ),
+        Ok(None) => {}
+        Err(e) => anyhow::bail!(
+            "nyrend --release-all: cannot scan the state directory for set-aside files: {e}; refusing"
+        ),
+    }
+    // `try_exists` so a metadata error (a permission/IO failure) is not mistaken for "absent" and
+    // silently treated as nothing-to-release.
+    match state.try_exists() {
+        Ok(false) => {
+            eprintln!("nyrend --release-all: no held-state file, nothing to release");
+            return Ok(());
+        }
+        Ok(true) => {}
+        Err(e) => anyhow::bail!(
+            "nyrend --release-all: cannot stat {}: {e}; refusing to release (state left in place)",
+            state.display()
+        ),
+    }
+    // Fail closed BEFORE any mutation: restore moves a corrupt file aside / rewrites a cleaned one
+    // as a side effect of loading, which would let a RERUN see a clean file and go on to delete an
+    // unverified hold. `state_is_clean` is a read-only, bounded validation with no side effects, so
+    // a corrupt file is left UNTOUCHED and every rerun aborts identically until a human resolves it.
+    // It returns the record count so we can detect a divergent SECOND read by restore below.
+    let validated = match contain::state_is_clean(&state) {
+        Ok(Some(n)) => n,
+        Ok(None) => anyhow::bail!(
+            "nyrend --release-all: held-state file {} is not fully parseable (bad header, over the \
+             cap, or an unparseable record); refusing to release — resolve it by hand before \
+             uninstalling (the file is left untouched)",
+            state.display()
+        ),
+        Err(e) => anyhow::bail!(
+            "nyrend --release-all: cannot read held-state file {}: {e}; refusing to release",
+            state.display()
+        ),
+    };
+    let (mut contain, report) = crate::containment::CrateContain::restore(None, state);
+    // The single-read refactor is v0.1.5; until then, detect a divergent second read (a transient
+    // error / truncation between the validation read and restore's read) rather than silently
+    // releasing a short set: if restore did not read exactly what was validated, refuse.
+    if let Err(why) = crate::containment::restore_matches_validation(validated, &report) {
+        anyhow::bail!(
+            "nyrend --release-all: the held-state file changed between validation and restore ({why}); \
+             refusing to release — resolve by hand before uninstalling (state directory left in place)"
+        );
+    }
+    let res = contain.release_all();
+    // A failed final persist means the on-disk set may not match what was released; treat it as a
+    // release failure so uninstall does not delete the state with that uncertainty.
+    if contain.persist_failed() {
+        anyhow::bail!(
+            "nyrend --release-all: could not rewrite the held-state file after releasing; refusing \
+             to continue so the stale file is not deleted with the true set unknown"
+        );
+    }
+    if res.messages.is_empty() {
+        eprintln!("nyrend --release-all: no held processes to release");
+    } else {
+        for l in &res.messages {
+            eprintln!("nyrend --release-all: {l}");
+        }
+    }
+    // A real failure (a live process that could not be resumed, or an unverifiable state) exits
+    // non-zero AND leaves the state file in place, so uninstall.sh aborts and keeps the binary +
+    // state for a retry rather than deleting them with something still frozen.
+    if !res.failed.is_empty() {
+        anyhow::bail!(
+            "{} incident(s) could not be released: {}; state kept for retry",
+            res.failed.len(),
+            res.failed.join(", ")
+        );
+    }
+    Ok(())
 }
 
 pub fn run() -> Result<()> {
@@ -107,7 +222,20 @@ pub fn run() -> Result<()> {
         }
     }
     let args = Args::parse();
+    // Warnings and errors to stderr, which the unit sends to the journal; the journal stamps
+    // the time. No line carries the licence key.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
     eprintln!("nyrend: version {}", env!("CARGO_PKG_VERSION"));
+    if args.release_all {
+        // Operator teardown: thaw everything and exit; never start the daemon or eBPF.
+        return release_all(args.force);
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -243,7 +371,8 @@ async fn daemon(args: Args) -> Result<()> {
     let mut table = Table::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut enforce = None;
-    let mut kills = 0u64;
+    let mut reported_kills = 0u64;
+    let mut last_kill_report: Option<std::time::Instant> = None;
     let mut switch_was = false;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
@@ -284,13 +413,29 @@ async fn daemon(args: Args) -> Result<()> {
                     tamper,
                     undone,
                 });
+                // The LSM task_kill counter rises on every refused kill; under --enforce that can
+                // be several a second. Report the cumulative total at most once every 5 minutes, so
+                // the journal shows kill-guard activity without the per-second spam the v0.1.4
+                // acceptance run saw. Compare against the last REPORTED total (not the last tick's),
+                // and advance it only when we actually print: so a burst that ends within the window
+                // is still reported in full on the next tick after the window, never swallowed.
                 let total: u64 = counts.get(&0, 0)?.iter().sum();
-                if total != kills {
-                    println!("lsm task_kill calls={total}");
-                    kills = total;
+                if total != reported_kills {
+                    let now = std::time::Instant::now();
+                    if last_kill_report
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(300))
+                    {
+                        println!("lsm task_kill calls={total}");
+                        reported_kills = total;
+                        last_kill_report = Some(now);
+                    }
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("nyrend: interrupted, stopping");
+                pipeline.goodbye().await;
+                break;
+            }
             _ = term.recv() => {
                 eprintln!("nyrend: SIGTERM, stopping");
                 pipeline.goodbye().await;

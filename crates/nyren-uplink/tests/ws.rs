@@ -6,7 +6,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use nyren_proto::{CommandAction, Down, Up, decode_line, encode_line};
 use nyren_uplink::{
-    Call, Config, Conn, MACHINE_ID_HEADER, RecordingContain, Transport, Uplink, Ws, with_roots,
+    Call, Config, Conn, MACHINE_ID_HEADER, RecordingContain, Refused, Transport, Uplink, Ws,
+    with_roots,
 };
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -280,6 +281,104 @@ async fn a_silent_link_is_dropped_and_redialled() {
     let (_quiet, _, _) = accept(&l, &pki).await;
     let (mut sock, _, _) = accept(&l, &pki).await;
     next_up(&mut sock).await;
+}
+
+/// Answers one upgrade with `status` and the control plane's JSON error body.
+async fn refuse(l: &TcpListener, pki: &Pki, status: u16, message: &str) {
+    use tokio::io::AsyncReadExt;
+    let (tcp, _) = timeout(WAIT, l.accept()).await.unwrap().unwrap();
+    let mut tls = pki.acceptor.accept(tcp).await.unwrap();
+    let mut req = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tls.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        req.extend_from_slice(&buf[..n]);
+    }
+    let body = serde_json::json!({ "error": { "code": "x", "message": message } }).to_string();
+    let res = format!(
+        "HTTP/1.1 {status} No\r\nx-marker: MARKER-FROM-A-HEADER\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tls.write_all(res.as_bytes()).await.unwrap();
+    tls.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_upgrade_carries_its_status_and_nothing_from_the_body() {
+    let pki = pki();
+    let (l, url) = listener().await;
+    let t = ws(&url, &pki);
+    let server =
+        tokio::spawn(async move { refuse(&l, &pki, 403, "MARKER-FROM-THE-BODY\u{7}").await });
+    let e = match timeout(WAIT, t.connect()).await.unwrap() {
+        Ok(_) => panic!("connected"),
+        Err(e) => e,
+    };
+    server.await.unwrap();
+    let r = e.get_ref().unwrap().downcast_ref::<Refused>().unwrap();
+    assert_eq!(r.status, 403);
+    assert_eq!(
+        e.to_string(),
+        format!("HTTP 403: {}", Refused { status: 403 }.reason())
+    );
+    assert!(!e.to_string().contains("MARKER"));
+}
+
+#[tokio::test]
+async fn the_status_file_follows_refused_then_accepted() {
+    let pki = pki();
+    let (l, url) = listener().await;
+    let path = std::env::temp_dir().join(format!(
+        "nyren-uplink-status-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut c = cfg(&url);
+    c.status_path = Some(path.clone());
+    let _up = Uplink::with_transport(
+        c,
+        ws(&url, &pki),
+        Arc::new(Mutex::new(RecordingContain::default())),
+    );
+    let read = |want: &'static str| {
+        let path = path.clone();
+        async move {
+            loop {
+                if let Ok(s) = std::fs::read_to_string(&path)
+                    && s.split(' ').nth(1) == Some(want)
+                {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    refuse(&l, &pki, 503, "x").await;
+    let s = timeout(WAIT, read("failed")).await.unwrap();
+    assert!(s.contains(" failed 503 HTTP 503: "), "{s}");
+    refuse(&l, &pki, 401, "unknown licence key").await;
+    let s = timeout(WAIT, read("refused")).await.unwrap();
+    let pid = std::process::id().to_string();
+    let f: Vec<&str> = s.trim_end().splitn(4, ' ').collect();
+    assert_eq!(&f[..3], &[pid.as_str(), "refused", "401"]);
+    assert_eq!(
+        f[3],
+        "HTTP 401: the licence key is missing or not recognised"
+    );
+    assert!(s.ends_with('\n') && s.lines().count() == 1);
+    let (mut sock, _, _) = accept(&l, &pki).await;
+    next_up(&mut sock).await;
+    let s = timeout(WAIT, read("accepted")).await.unwrap();
+    assert_eq!(s, format!("{pid} accepted 0 -\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0, "not writable by group or others: {mode:o}");
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// An HTTPS server answering one request per entry of `answers` (chunked); returns the requests.

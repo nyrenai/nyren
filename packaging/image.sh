@@ -42,7 +42,7 @@ fi
 [ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name" | sha256sum -c --quiet
 [ -s "$cache/LICENSE-2.0.txt" ] || curl -fsSL -o "$cache/LICENSE-2.0.txt" "$license_url"
 
-cp -R "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/profiles" "$stage/"
+cp -R "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/uninstall.sh" "$root/dist/profiles" "$stage/"
 mkdir "$stage/model"
 cp "$model_cache/$model_name" "$stage/model/$model_name"
 {

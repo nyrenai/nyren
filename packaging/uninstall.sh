@@ -132,5 +132,13 @@ fi
 "$systemctl" daemon-reload 2>/dev/null || true
 rm -f "$bin"
 rm -rf /etc/nyren /var/lib/nyren /run/nyren
+# Remove our own installed copy LAST: a running script keeps executing after its file is unlinked,
+# so the rest of this run still completes. The lib dir goes too when empty. install.sh places this
+# copy for offline teardown; a dev running uninstall.sh from a dist/checkout simply has no such copy.
+# Tolerant of failure (|| true): teardown has already removed the daemon by here, so a read-only
+# /usr/local/lib must NOT make the whole run exit non-zero and skip the completion message — the
+# worst case is a stray script left on a read-only mount, which the operator clears by hand.
+rm -f /usr/local/lib/nyren/uninstall.sh 2>/dev/null || true
+rmdir /usr/local/lib/nyren 2>/dev/null || true
 
 echo "uninstall.sh: nyrend removed."

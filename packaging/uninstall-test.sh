@@ -27,9 +27,11 @@ check() { if eval "$2"; then ok "$1"; else not_ok "$1"; fi; }
 # The files a prior install left, that uninstall.sh thaws-then-removes.
 setup() {
   : > "$log"
-  rm -rf /etc/nyren /var/lib/nyren /run/nyren
-  mkdir -p /etc/nyren /var/lib/nyren /run/nyren /etc/systemd/system /etc/default/grub.d /usr/local/bin
+  rm -rf /etc/nyren /var/lib/nyren /run/nyren /usr/local/lib/nyren
+  mkdir -p /etc/nyren /var/lib/nyren /run/nyren /etc/systemd/system /etc/default/grub.d /usr/local/bin /usr/local/lib/nyren
   cp "$stubs/nyrend" /usr/local/bin/nyrend
+  # install.sh places a matching uninstall.sh here for offline teardown; uninstall removes it last.
+  : > /usr/local/lib/nyren/uninstall.sh
   : > /etc/systemd/system/nyrend.service
   : > /etc/systemd/system/nyren.slice
   : > /etc/default/grub.d/99-nyren-lsm.cfg
@@ -49,8 +51,17 @@ check "--release-all is invoked while the binary still exists" 'grep -q "nyrend 
 check "the unit is disabled" 'grep -q "systemctl disable nyrend" "$log"'
 check "the binary, config, state and unit files are removed" '[ ! -e /usr/local/bin/nyrend ] && [ ! -e /etc/nyren ] && [ ! -e /var/lib/nyren ] && [ ! -e /etc/systemd/system/nyrend.service ] && [ ! -e /etc/systemd/system/nyren.slice ]'
 check "the installer override (licence.conf) and its now-empty dir are removed (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ ! -e /etc/systemd/system/nyrend.service.d ]'
+check "the host's offline uninstall copy and its lib dir are removed" '[ ! -e /usr/local/lib/nyren/uninstall.sh ] && [ ! -e /usr/local/lib/nyren ]'
 check "the grub drop-in file itself is removed (D7), not just the note printed" '[ ! -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
 check "the reboot/grub note IS printed when the grub drop-in existed (D7)" 'grep -q "run update-grub and reboot" "$work/out"'
+
+# --- 1e) Run the REAL script FROM its installed path: it unlinks itself yet still completes. ---
+setup
+cp "$src/uninstall.sh" /usr/local/lib/nyren/uninstall.sh
+if NYREN_SYSTEMCTL="$stubs/systemctl" NYREN_BIN=/usr/local/bin/nyrend \
+   bash /usr/local/lib/nyren/uninstall.sh > "$work/out" 2>&1; then ok "the installed copy runs and exits 0"; else not_ok "the installed copy runs and exits 0"; fi
+check "a script run from its own installed path still reaches the final message after unlinking itself" 'grep -q "nyrend removed" "$work/out"'
+check "the installed copy removed itself" '[ ! -e /usr/local/lib/nyren/uninstall.sh ]'
 
 # --- 1b) No grub drop-in (installed without --self-protect): the reboot/grub note is suppressed (D7). ---
 setup
@@ -86,7 +97,7 @@ if run > "$work/out" 2>&1; then not_ok "a failed --release-all aborts (non-zero)
 unset NYREN_FAKE_RELEASE_RC
 check "the binary and state are KEPT when --release-all fails" '[ -x /usr/local/bin/nyrend ] && [ -e /var/lib/nyren/held.state ]'
 check "the unit files are NOT removed when --release-all fails" '[ -e /etc/systemd/system/nyrend.service ] && [ -e /etc/systemd/system/nyren.slice ]'
-check "the override dir and grub drop-in are KEPT on a release-fail abort (fail-closed, before any removal)" '[ -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
+check "the override dir, grub drop-in and host uninstall copy are KEPT on a release-fail abort (fail-closed)" '[ -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ -e /etc/default/grub.d/99-nyren-lsm.cfg ] && [ -e /usr/local/lib/nyren/uninstall.sh ]'
 check "the unit is NOT disabled when --release-all fails" '! grep -q "systemctl disable nyrend" "$log"'
 check "it explains the binary + state were kept" 'grep -q "KEPT" "$work/out"'
 
@@ -97,7 +108,7 @@ if run > "$work/out" 2>&1; then not_ok "an unconfirmed stop aborts (non-zero)"; 
 unset NYREN_FAKE_STOP_ERR
 check "--release-all is NOT invoked when the stop could not be confirmed" '! grep -q "nyrend --release-all" "$log"'
 check "nothing is removed when the stop could not be confirmed" '[ -x /usr/local/bin/nyrend ] && [ -e /var/lib/nyren/held.state ] && [ -e /etc/systemd/system/nyrend.service ]'
-check "the override dir and grub drop-in are KEPT on an unconfirmed-stop abort" '[ -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
+check "the override dir, grub drop-in and host uninstall copy are KEPT on an unconfirmed-stop abort" '[ -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ -e /etc/default/grub.d/99-nyren-lsm.cfg ] && [ -e /usr/local/lib/nyren/uninstall.sh ]'
 
 # --- 3b) a broken systemctl / bus error (a bare "No such file") must NOT be read as unit-absence: ABORT. ---
 setup

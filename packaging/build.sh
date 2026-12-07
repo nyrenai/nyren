@@ -53,6 +53,8 @@ cargo build --release -p nyrend --features "$features" --target "$target"
 
 mkdir -p dist
 cp "target/$target/release/nyrend" dist/nyrend
-cp packaging/nyrend.service packaging/nyren.slice packaging/nyrend.env.in packaging/install.sh dist/
+# uninstall.sh ships in dist/ too, so install.sh can place a matching copy on the host for offline
+# teardown (no network needed to fetch it later).
+cp packaging/nyrend.service packaging/nyren.slice packaging/nyrend.env.in packaging/install.sh packaging/uninstall.sh dist/
 cp -R packaging/profiles dist/
 file dist/nyrend || true

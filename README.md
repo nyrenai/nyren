@@ -52,7 +52,7 @@ Before it writes anything, `install.sh` checks that the host can run nyrend (BTF
 
 ## Self-protection
 
-`--self-protect` turns on BPF-LSM self-protection: it adds `--enforce` to `NYREND_ARGS` and `bpf` to the kernel's LSM list (a reboot activates the LSM change). While enforcing, nyrend freezes any process that writes its protected files, and the BPF-LSM hooks let the kernel refuse signals, `ptrace`, and BPF tampering aimed at nyrend from every process except systemd (pid 1), so an attacker cannot quietly kill or detach it — `systemctl stop nyrend` still works. The kill switch is `touch /run/nyren/disable-enforce`; the unit creates `/run/nyren`, so it works once nyrend has started, with or without a control plane. Without `--self-protect`, nyrend still detects and freezes but does not protect itself.
+`--self-protect` turns on BPF-LSM self-protection: it adds `--enforce` to `NYREND_ARGS` and `bpf` to the kernel's LSM list (a reboot activates the LSM change). While enforcing, nyrend freezes any process that writes its protected files, and the BPF-LSM hooks make the kernel refuse other processes' attempts to signal, `ptrace`, or tamper (via BPF) with nyrend, so an attacker cannot quietly kill or detach it; systemd (pid 1) is still allowed to stop the service, so `systemctl stop nyrend` works. The kill switch is `touch /run/nyren/disable-enforce`; the unit creates `/run/nyren`, so it works once nyrend has started, with or without a control plane. Without `--self-protect`, nyrend still detects and freezes but does not protect itself.
 
 ## Uninstall
 

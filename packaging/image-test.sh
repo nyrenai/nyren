@@ -68,6 +68,8 @@ EOF
 cloud-localds "$work/seed.img" "$work/user-data"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$work/disk.qcow2"
 
+# The console log is the test user's file, written by its own shell.
+# shellcheck disable=SC2024
 sudo qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -nographic \
   -drive file="$work/disk.qcow2",if=virtio -drive file="$work/seed.img",if=virtio,format=raw \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 \
@@ -92,6 +94,7 @@ model_name=${model_url%%[?#]*}
 model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
 case "$model_name" in ''|.*) model_name=model.gguf ;; *.gguf) ;; *) model_name=$model_name.gguf ;; esac
 threshold=${EXPECT_THRESHOLD:-0.9}
+[[ $threshold =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "image-test: EXPECT_THRESHOLD must be a number, got '$threshold'" >&2; exit 1; }
 expect() { grep -qE "$1" "$work/result.txt" || { echo "image-test: expected $2" >&2; exit 1; }; }
 expect '^cloud-init rc=0$' "cloud-init to finish without errors"
 expect '^active$' "nyrend active"

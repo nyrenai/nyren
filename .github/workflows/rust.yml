@@ -40,7 +40,7 @@ jobs:
         # Pinned image (koalaman/shellcheck:v0.12.0), not the runner's bundled shellcheck nor the
         # floating :stable tag: a version bump that makes a new check a warning could otherwise turn
         # main red with no code change (SC2336 did). Bump this tag deliberately.
-        run: docker run --rm -v "$PWD:/src:ro" koalaman/shellcheck:v0.12.0 -S warning /src/packaging/install.sh /src/packaging/install-test.sh /src/packaging/image.sh
+        run: docker run --rm -v "$PWD:/src:ro" koalaman/shellcheck:v0.12.0 -S warning /src/packaging/install.sh /src/packaging/install-test.sh /src/packaging/image.sh /src/packaging/image-test.sh
 
       - name: Image-test matcher
         run: packaging/image-test.sh --self-test

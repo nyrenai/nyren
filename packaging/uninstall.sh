@@ -107,12 +107,15 @@ fi
 # when it was: an install without --self-protect never creates it, so the note was noise there.
 grub_dropin=/etc/default/grub.d/99-nyren-lsm.cfg
 had_grub_dropin=0
-[ -e "$grub_dropin" ] && had_grub_dropin=1
+# -e is false for a dangling symlink; -L catches that too, so a symlinked drop-in still counts.
+{ [ -e "$grub_dropin" ] || [ -L "$grub_dropin" ]; } && had_grub_dropin=1
 rm -f /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice "$grub_dropin"
-# Remove the whole nyren systemd override directory so no unit fragment survives the uninstall. The
-# hosted installer drops nyrend.service.d/licence.conf in (an EnvironmentFile *reference*, not the
-# key); the key itself lives in /etc/nyren/licence.env and is removed below with /etc/nyren.
-rm -rf /etc/systemd/system/nyrend.service.d
+# Remove the hosted installer's override (nyrend.service.d/licence.conf — an EnvironmentFile
+# *reference*, not the key; the key is in /etc/nyren/licence.env, removed below with /etc/nyren),
+# then rmdir the directory ONLY if it is now empty, so an operator's own `systemctl edit nyrend`
+# drop-ins in the same standard override dir are preserved.
+rm -f /etc/systemd/system/nyrend.service.d/licence.conf
+rmdir /etc/systemd/system/nyrend.service.d 2>/dev/null || true
 "$systemctl" daemon-reload 2>/dev/null || true
 rm -f "$bin"
 rm -rf /etc/nyren /var/lib/nyren /run/nyren

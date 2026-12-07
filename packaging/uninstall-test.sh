@@ -48,7 +48,8 @@ check "the unit is stopped BEFORE --release-all (so it cannot re-freeze a thawed
 check "--release-all is invoked while the binary still exists" 'grep -q "nyrend --release-all" "$log"'
 check "the unit is disabled" 'grep -q "systemctl disable nyrend" "$log"'
 check "the binary, config, state and unit files are removed" '[ ! -e /usr/local/bin/nyrend ] && [ ! -e /etc/nyren ] && [ ! -e /var/lib/nyren ] && [ ! -e /etc/systemd/system/nyrend.service ] && [ ! -e /etc/systemd/system/nyren.slice ]'
-check "the systemd override directory (nyrend.service.d) is removed (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d ]'
+check "the installer override (licence.conf) and its now-empty dir are removed (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ ! -e /etc/systemd/system/nyrend.service.d ]'
+check "the grub drop-in file itself is removed (D7), not just the note printed" '[ ! -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
 check "the reboot/grub note IS printed when the grub drop-in existed (D7)" 'grep -q "run update-grub and reboot" "$work/out"'
 
 # --- 1b) No grub drop-in (installed without --self-protect): the reboot/grub note is suppressed (D7). ---
@@ -59,6 +60,13 @@ check "the grub/reboot note is NOT printed when no drop-in was present (D7)" '! 
 check "it still reports nyrend removed" 'grep -q "nyrend removed" "$work/out"'
 check "the override directory is still removed without a grub drop-in (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d ]'
 
+# --- 1c) An operator's own drop-in (systemctl edit) is PRESERVED; only licence.conf + empty dir go. ---
+setup
+: > /etc/systemd/system/nyrend.service.d/10-limits.conf
+if run > "$work/out" 2>&1; then ok "uninstall exits 0 with an operator drop-in present"; else not_ok "uninstall exits 0 with an operator drop-in present"; fi
+check "the installer's licence.conf is removed" '[ ! -e /etc/systemd/system/nyrend.service.d/licence.conf ]'
+check "the operator's own drop-in and the dir are KEPT (not rm -rf'd)" '[ -e /etc/systemd/system/nyrend.service.d/10-limits.conf ] && [ -d /etc/systemd/system/nyrend.service.d ]'
+
 # --- 2) --release-all fails: ABORT, and KEEP the binary + state + unit files (nothing removed). ---
 setup
 export NYREN_FAKE_RELEASE_RC=1
@@ -66,6 +74,7 @@ if run > "$work/out" 2>&1; then not_ok "a failed --release-all aborts (non-zero)
 unset NYREN_FAKE_RELEASE_RC
 check "the binary and state are KEPT when --release-all fails" '[ -x /usr/local/bin/nyrend ] && [ -e /var/lib/nyren/held.state ]'
 check "the unit files are NOT removed when --release-all fails" '[ -e /etc/systemd/system/nyrend.service ] && [ -e /etc/systemd/system/nyren.slice ]'
+check "the override dir and grub drop-in are KEPT on a release-fail abort (fail-closed, before any removal)" '[ -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
 check "the unit is NOT disabled when --release-all fails" '! grep -q "systemctl disable nyrend" "$log"'
 check "it explains the binary + state were kept" 'grep -q "KEPT" "$work/out"'
 
@@ -76,6 +85,7 @@ if run > "$work/out" 2>&1; then not_ok "an unconfirmed stop aborts (non-zero)"; 
 unset NYREN_FAKE_STOP_ERR
 check "--release-all is NOT invoked when the stop could not be confirmed" '! grep -q "nyrend --release-all" "$log"'
 check "nothing is removed when the stop could not be confirmed" '[ -x /usr/local/bin/nyrend ] && [ -e /var/lib/nyren/held.state ] && [ -e /etc/systemd/system/nyrend.service ]'
+check "the override dir and grub drop-in are KEPT on an unconfirmed-stop abort" '[ -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
 
 # --- 3b) a broken systemctl / bus error (a bare "No such file") must NOT be read as unit-absence: ABORT. ---
 setup

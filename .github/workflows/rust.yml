@@ -42,6 +42,9 @@ jobs:
         # main red with no code change (SC2336 did). Bump this tag deliberately.
         run: docker run --rm -v "$PWD:/src:ro" koalaman/shellcheck:v0.12.0 -S warning /src/packaging/install.sh /src/packaging/install-test.sh /src/packaging/image.sh
 
+      - name: Image-test matcher
+        run: packaging/image-test.sh --self-test
+
       - name: Test
         run: docker run --rm -e NYREN_INSTALL_TEST=1 -v "$PWD:/src:ro" ubuntu:24.04 bash /src/packaging/install-test.sh
 

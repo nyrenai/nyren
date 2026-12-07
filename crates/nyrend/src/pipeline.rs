@@ -2288,6 +2288,16 @@ fn verdict_action(judge: &str, p: f64, thr: f64, ms: u128, summary: Option<Strin
     }
 }
 
+/// The line printed once the model is loaded. packaging/image-test.sh checks the model's file
+/// name, "loaded" and the threshold in it: keep those as they are.
+#[cfg(any(feature = "llama", test))]
+fn model_loaded_line(name: &str, size_mib: Option<u64>, ms: u128, threshold: f64) -> String {
+    let size = size_mib
+        .map(|mib| format!(" ({mib} MiB)"))
+        .unwrap_or_default();
+    format!("nyrend: model {name}{size} loaded in {ms} ms, threshold {threshold}")
+}
+
 #[cfg(feature = "llama")]
 fn load_judge(model: &std::path::Path, threshold: Option<f64>) -> Option<Box<dyn Judge>> {
     let mut cfg = nyren_detect::JudgeConfig::new(model);
@@ -2296,23 +2306,15 @@ fn load_judge(model: &std::path::Path, threshold: Option<f64>) -> Option<Box<dyn
         .map_or(String::new(), |n| n.to_string_lossy().into_owned());
     cfg.threshold = threshold.unwrap_or_else(|| decide::model_threshold(&file_name));
     let t = std::time::Instant::now();
-    let size_mib = std::fs::metadata(model).map(|m| m.len() / (1024 * 1024));
+    let size_mib = std::fs::metadata(model)
+        .ok()
+        .map(|m| m.len() / (1024 * 1024));
     match nyren_detect::llama::LlamaJudge::load(cfg) {
         Ok(j) => {
-            match size_mib {
-                Ok(mib) => eprintln!(
-                    "nyrend: model {} ({mib} MiB) loaded in {} ms, threshold {}",
-                    j.name(),
-                    t.elapsed().as_millis(),
-                    j.threshold()
-                ),
-                Err(_) => eprintln!(
-                    "nyrend: model {} loaded in {} ms, threshold {}",
-                    j.name(),
-                    t.elapsed().as_millis(),
-                    j.threshold()
-                ),
-            }
+            eprintln!(
+                "{}",
+                model_loaded_line(j.name(), size_mib, t.elapsed().as_millis(), j.threshold())
+            );
             Some(Box::new(j))
         }
         Err(e) => {
@@ -2614,6 +2616,22 @@ fn unit(pid: u32) -> Option<String> {
 mod tests {
     use super::*;
     use nyren_detect::{Window, judge::Error};
+
+    #[test]
+    fn model_loaded_line_keeps_what_image_test_reads() {
+        let name = "granite-4.0-350m-Q4_K_M.gguf";
+        assert_eq!(
+            model_loaded_line(name, Some(226), 1515, 0.9),
+            "nyrend: model granite-4.0-350m-Q4_K_M.gguf (226 MiB) loaded in 1515 ms, threshold 0.9"
+        );
+        assert_eq!(
+            model_loaded_line(name, None, 1515, 0.9),
+            "nyrend: model granite-4.0-350m-Q4_K_M.gguf loaded in 1515 ms, threshold 0.9"
+        );
+        assert!(
+            model_loaded_line(name, Some(1), 2, 0.85).ends_with(" loaded in 2 ms, threshold 0.85")
+        );
+    }
 
     struct Fixed(f64);
 

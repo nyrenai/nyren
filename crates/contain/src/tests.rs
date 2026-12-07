@@ -1718,6 +1718,103 @@ fn pid_freeze_then_thaw_signals_through_the_held_fd() {
 }
 
 #[test]
+fn release_all_thaws_every_held_incident() {
+    // The operator teardown path: thaw everything held (a unit cgroup AND a pid), so nothing is left
+    // frozen, and empty the held set.
+    let mut fx = Fx::new();
+    fx.unit(EVIL, "0");
+    fx.proc(500, "xmrig", None);
+    assert!(fx.freeze("u1", unit_t(EVIL)).is_ok());
+    assert!(fx.freeze("p1", pid_t(500, "xmrig")).is_ok());
+    assert_eq!(fx.knob(EVIL), "1");
+    let res = fx.c.release_all();
+    assert_eq!(res.messages.len(), 2, "both incidents reported: {res:?}");
+    assert!(res.failed.is_empty(), "nothing failed: {res:?}");
+    // The unit cgroup is thawed (freeze knob 0) and the pid is resumed (SIGCONT).
+    assert_eq!(fx.knob(EVIL), "0");
+    assert!(fx.sent().contains(&Sig(500, Cont)), "{:?}", fx.sent());
+    // Nothing is held any more.
+    fx.refused(|fx| fx.act(Verdict::Thaw, "u1", None));
+    fx.refused(|fx| fx.act(Verdict::Thaw, "p1", None));
+    // A second release_all is a no-op (nothing held or pending).
+    let res = fx.c.release_all();
+    assert!(res.messages.is_empty() && res.failed.is_empty(), "{res:?}");
+}
+
+#[test]
+fn release_all_reports_a_live_hold_it_cannot_resume_as_failed_and_keeps_it() {
+    // A held process whose SIGCONT cannot be delivered (a transient, non-ESRCH error) must be
+    // reported as FAILED and KEPT — so uninstall aborts and keeps the binary + state — not
+    // silently dropped. A positively-gone hold alongside it is released without counting.
+    let mut fx = Fx::new();
+    fx.proc(500, "xmrig", None);
+    fx.proc(501, "xmrig", None);
+    assert!(fx.freeze("live", pid_t(500, "xmrig")).is_ok());
+    assert!(fx.freeze("gone", pid_t(501, "xmrig")).is_ok());
+    fx.flaky.borrow_mut().insert(500); // cannot be resumed right now
+    fx.dead.borrow_mut().insert(501); // positively gone
+    let res = fx.c.release_all();
+    assert_eq!(
+        res.failed,
+        ["live"],
+        "only the unresumable hold failed: {res:?}"
+    );
+    // The failed incident is still held (retryable); the gone one is dropped.
+    assert!(fx.c.holds_incident("live"));
+    assert!(!fx.c.holds_incident("gone"));
+    // Once the transient error clears, a rerun releases it and reports no failure.
+    fx.flaky.borrow_mut().clear();
+    let res = fx.c.release_all();
+    assert!(res.failed.is_empty(), "{res:?}");
+    assert!(fx.sent().contains(&Sig(500, Cont)));
+    assert!(!fx.c.holds_incident("live"));
+}
+
+#[test]
+fn release_all_resumes_a_pending_pid() {
+    // A pending pid record (its SIGSTOP still in flight at restart, so not re-adopted as stopped)
+    // would be stranded forever after an uninstall if the stop landed late. release_all resumes
+    // it IDENTITY-EXACT — the same pid+start is SIGCONT'd — so nothing is left frozen.
+    let mut fx = Fx::persisting();
+    fx.proc(500, "xmrig", None);
+    fx.stat_state(500, 1000, 'T');
+    assert!(fx.freeze("p1", pid_at(500, "xmrig", 1000)).is_ok());
+    fx.stat_state(500, 1000, 'R'); // not stopped at restart → the record goes pending
+    let r = fx.restart();
+    assert!(
+        r.readopted.is_empty() && r.dropped.is_empty(),
+        "pending: {r:?}"
+    );
+    let res = fx.c.release_all();
+    assert!(res.failed.is_empty(), "{res:?}");
+    assert!(fx.sent().contains(&Sig(500, Cont)), "{:?}", fx.sent());
+}
+
+#[test]
+fn release_all_leaves_a_recycled_pending_pid_untouched() {
+    // Identity-exact: a pending pid whose number has since been RECYCLED (a different start time)
+    // is not ours — release_all must NOT SIGCONT it, and it is not a failure.
+    let mut fx = Fx::persisting();
+    fx.proc(500, "xmrig", None);
+    fx.stat_state(500, 1000, 'T');
+    assert!(fx.freeze("p1", pid_at(500, "xmrig", 1000)).is_ok());
+    fx.stat_state(500, 1000, 'R'); // pending at restart
+    let r = fx.restart();
+    assert!(
+        r.readopted.is_empty() && r.dropped.is_empty(),
+        "pending: {r:?}"
+    );
+    // The pid is now a different process (start 2000): not the one the record named.
+    fx.stat_state(500, 2000, 'R');
+    let res = fx.c.release_all();
+    assert!(
+        res.failed.is_empty(),
+        "a recycled pid is not a failure: {res:?}"
+    );
+    assert!(!fx.sent().contains(&Sig(500, Cont)), "{:?}", fx.sent());
+}
+
+#[test]
 fn pid_freeze_then_kill_signals_through_the_held_fd() {
     let mut fx = Fx::new();
     fx.proc(500, "xmrig", None);
@@ -2758,6 +2855,70 @@ fn restart_drops_a_pid_record_with_no_start_time() {
     let r = fx.restart();
     assert!(r.readopted.is_empty(), "{r:?}");
     assert!(!fx.events()[seen..].iter().any(|e| matches!(e, Sig(..))));
+}
+
+#[test]
+fn a_corrupt_state_file_is_moved_aside_and_not_rewritten_empty() {
+    // A corrupt (bad-header) state file is moved aside on restore, and the original is NOT
+    // recreated as a clean-empty file: rewriting empty would let a teardown rerun accept it and
+    // delete recovery data (the R10 rerun hole). Left as `.corrupt`, teardown refuses on it.
+    let mut fx = Fx::persisting();
+    fs::write(fx.state_path(), b"garbage header\npid 6931 500 1\n").unwrap();
+    let r = fx.restart();
+    assert!(
+        r.moved_aside.is_some(),
+        "a corrupt file is moved aside: {r:?}"
+    );
+    assert!(
+        !fx.state_path().exists(),
+        "the corrupt original must not be recreated as an empty state file"
+    );
+    assert!(
+        fx.state_path().with_extension("corrupt").exists(),
+        "it was renamed to .corrupt"
+    );
+}
+
+#[test]
+fn a_corrupt_state_file_whose_aside_rename_fails_is_left_intact() {
+    // When move_aside cannot rename the corrupt file aside (here the .corrupt target is a non-empty
+    // directory, so the rename fails), restore must LEAVE the corrupt original in place — neither
+    // unlink it nor rewrite it to empty — so teardown keeps refusing on it (state_is_clean -> None)
+    // every run instead of a rerun accepting an empty file.
+    let mut fx = Fx::persisting();
+    let corrupt = b"garbage header\npid 6931 500 1\n";
+    fs::write(fx.state_path(), corrupt).unwrap();
+    let blocker = fx.state_path().with_extension("corrupt");
+    fs::create_dir(&blocker).unwrap();
+    fs::write(blocker.join("x"), "x").unwrap(); // non-empty, so rename-over-dir fails
+    let r = fx.restart();
+    assert!(
+        r.moved_aside.is_none(),
+        "the aside rename failed, so nothing was moved: {r:?}"
+    );
+    assert_eq!(
+        fs::read(fx.state_path()).unwrap(),
+        corrupt,
+        "the corrupt original must be left byte-for-byte intact"
+    );
+}
+
+#[test]
+fn a_state_file_with_a_dropped_line_is_not_compacted_on_restore() {
+    // A valid header with one unparseable (torn) line: restore adopts the good records but must
+    // NOT rewrite the file to the compacted set — otherwise a teardown rerun would accept the
+    // reduced file (missing the torn record's hold). The torn file is left intact; teardown then
+    // refuses on it (state_is_clean -> None on the unparseable line).
+    let mut fx = Fx::persisting();
+    let torn = "nyren-held 1\ntorn nonsense line\n";
+    fs::write(fx.state_path(), torn).unwrap();
+    let r = fx.restart();
+    assert!(r.dropped_lines >= 1, "the torn line was counted: {r:?}");
+    assert_eq!(
+        fs::read_to_string(fx.state_path()).unwrap(),
+        torn,
+        "a dropped-line file must be left intact, not compacted to the reduced set"
+    );
 }
 
 #[test]

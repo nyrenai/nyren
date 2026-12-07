@@ -21,7 +21,7 @@ if [ "${1:-}" = --self-test ]; then
   re=$(model_line_re "$m" 0.9)
   fail=0
   check() {
-    if printf '%s\n' "$2" | grep -qE "$re"; then got=accept; else got=reject; fi
+    if grep -qE "$re" <<<"$2"; then got=accept; else got=reject; fi
     [ "$got" = "$1" ] || { echo "image-test --self-test: should $1: $2" >&2; fail=1; }
   }
   check accept "run: nyrend: model $m loaded in 1515 ms, threshold 0.9"

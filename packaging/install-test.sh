@@ -124,6 +124,21 @@ check "no tailscale step" '! grep -qi tailscale <<< "$out"'
 # shipped one (so it is the INSTALLED version), 0755, so an air-gapped host can tear down later.
 check "offline teardown: uninstall.sh is placed on the host" '[ -e /usr/local/lib/nyren/uninstall.sh ]'
 check "offline teardown: the host copy is 0755 and byte-identical to the shipped script" '[ "$(stat -c %a /usr/local/lib/nyren/uninstall.sh)" = 755 ] && cmp -s "$pkg/uninstall.sh" /usr/local/lib/nyren/uninstall.sh'
+check "offline teardown: /usr/local/lib/nyren is a root-owned directory" '[ -d /usr/local/lib/nyren ] && [ "$(stat -c %U /usr/local/lib/nyren)" = root ]'
+
+# Upgrade: a re-run replaces a stale/modified host copy with the shipped one (same step as the binary).
+echo STALE-OLD-COPY > /usr/local/lib/nyren/uninstall.sh
+run --
+check "upgrade: a stale host uninstall copy is replaced with the shipped script" 'cmp -s "$pkg/uninstall.sh" /usr/local/lib/nyren/uninstall.sh'
+
+# A dist that lacks uninstall.sh (hand-assembled/partial): the binary still installs; with no prior
+# host copy, none is placed and the teardown notice is not printed.
+clean
+rm -f "$pkg/uninstall.sh"
+run --
+check "missing uninstall.sh in dist: the binary still installs (exit 0)" '[ "$code" = 0 ] && [ -x /usr/local/bin/nyrend ]'
+check "missing uninstall.sh in dist: no host copy placed when none pre-existed" '[ ! -e /usr/local/lib/nyren/uninstall.sh ]'
+cp "$src/uninstall.sh" "$pkg/uninstall.sh"   # restore for later cases that cmp against it
 # The unit must create its own /run/nyren so the emergency kill switch always has a directory
 # (/run is tmpfs; a rebooted host with no control plane configured has nothing else to create it).
 check "unit declares RuntimeDirectory=nyren" 'grep -q "^RuntimeDirectory=nyren$" /etc/systemd/system/nyrend.service'

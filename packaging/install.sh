@@ -234,10 +234,18 @@ if [ -n "$licence" ]; then
 fi
 install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
 # Place a matching uninstall.sh on the host in the SAME step as the binary, so an air-gapped host
-# can tear nyrend down with no network, and a re-run (upgrade) replaces it alongside the binary so
-# the two never drift. Guarded: an older dist tarball without it still installs the binary.
+# can tear nyrend down with no network, and a normal re-run (a dist that contains it) replaces it
+# alongside the binary so the two never drift. If a hand-assembled dist lacks it, the guard keeps
+# any copy already on the host rather than strand an offline host with no teardown at all: the
+# script targets only stable paths (the binary, /var/lib/nyren, the unit files, the grub drop-in)
+# and defers version-specific work to `$bin --release-all`, so a copy from another v0.1.x dist is
+# still correct. (A cross-series path change would need a version marker; out of scope here.)
 if [ -f "$here/uninstall.sh" ]; then
-  install -D -m 0755 "$here/uninstall.sh" /usr/local/lib/nyren/uninstall.sh
+  # Best-effort: offline teardown is a convenience, so a read-only /usr/local/lib must not fail the
+  # whole install (the daemon itself still installs). The teardown-path notice below prints only
+  # when the copy is actually present, so a skipped copy is never advertised.
+  install -D -m 0755 "$here/uninstall.sh" /usr/local/lib/nyren/uninstall.sh \
+    || echo "install.sh: could not place /usr/local/lib/nyren/uninstall.sh; offline teardown will need the network"
 fi
 install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 

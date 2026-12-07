@@ -233,6 +233,12 @@ if [ -n "$licence" ]; then
   chmod 0600 /etc/nyren/licence.env
 fi
 install -m 0755 "$here/nyrend" /usr/local/bin/nyrend
+# Place a matching uninstall.sh on the host in the SAME step as the binary, so an air-gapped host
+# can tear nyrend down with no network, and a re-run (upgrade) replaces it alongside the binary so
+# the two never drift. Guarded: an older dist tarball without it still installs the binary.
+if [ -f "$here/uninstall.sh" ]; then
+  install -D -m 0755 "$here/uninstall.sh" /usr/local/lib/nyren/uninstall.sh
+fi
 install -m 0644 "$here/profiles/$profile.toml" /etc/nyren/profile.toml
 
 [ -f /etc/nyren/nyrend.env ] || install -m 0644 "$here/nyrend.env.in" /etc/nyren/nyrend.env
@@ -309,4 +315,7 @@ fi
 systemctl daemon-reload
 systemctl restart nyrend
 [ -n "$switch" ] && rm -f /run/nyren/disable-enforce
+if [ -e /usr/local/lib/nyren/uninstall.sh ]; then
+  echo "install.sh: to remove nyrend later, even with no network: sudo /usr/local/lib/nyren/uninstall.sh"
+fi
 systemctl --no-pager --lines=0 status nyrend

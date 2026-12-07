@@ -17,7 +17,7 @@ pkg=$work/packaging
 stubs=$work/stubs
 log=$work/log
 mkdir -p "$pkg" "$stubs"
-cp -R "$src/install.sh" "$src/nyrend.env.in" "$src/nyrend.service" "$src/nyren.slice" "$src/profiles" "$pkg/"
+cp -R "$src/install.sh" "$src/uninstall.sh" "$src/nyrend.env.in" "$src/nyrend.service" "$src/nyren.slice" "$src/profiles" "$pkg/"
 printf '#!/bin/sh\necho nyrend\n' > "$pkg/nyrend"
 echo GGUFlocal > "$work/local.gguf"
 echo GGUFspaced > "$work/nyren-1 preview.gguf"
@@ -68,7 +68,7 @@ not_ok() { echo "not ok - $1"; fail=1; }
 check() { if eval "$2"; then ok "$1"; else not_ok "$1"; fi; }
 
 clean() {
-  rm -rf /etc/nyren /var/lib/nyren /usr/local/bin/nyrend /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice
+  rm -rf /etc/nyren /var/lib/nyren /usr/local/bin/nyrend /usr/local/lib/nyren /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice
   mkdir -p /etc/systemd/system /usr/local/bin
 }
 
@@ -120,6 +120,10 @@ run --
 check "no boat agent: exit 0" '[ "$code" = 0 ]'
 check "no boat agent: strict is the default" '[ "$(installed_profile)" = strict ]'
 check "no tailscale step" '! grep -qi tailscale <<< "$out"'
+# Offline teardown: install.sh places a matching uninstall.sh on the host, byte-identical to the
+# shipped one (so it is the INSTALLED version), 0755, so an air-gapped host can tear down later.
+check "offline teardown: uninstall.sh is placed on the host" '[ -e /usr/local/lib/nyren/uninstall.sh ]'
+check "offline teardown: the host copy is 0755 and byte-identical to the shipped script" '[ "$(stat -c %a /usr/local/lib/nyren/uninstall.sh)" = 755 ] && cmp -s "$pkg/uninstall.sh" /usr/local/lib/nyren/uninstall.sh'
 # The unit must create its own /run/nyren so the emergency kill switch always has a directory
 # (/run is tmpfs; a rebooted host with no control plane configured has nothing else to create it).
 check "unit declares RuntimeDirectory=nyren" 'grep -q "^RuntimeDirectory=nyren$" /etc/systemd/system/nyrend.service'

@@ -27,9 +27,11 @@ check() { if eval "$2"; then ok "$1"; else not_ok "$1"; fi; }
 # The files a prior install left, that uninstall.sh thaws-then-removes.
 setup() {
   : > "$log"
-  rm -rf /etc/nyren /var/lib/nyren /run/nyren
-  mkdir -p /etc/nyren /var/lib/nyren /run/nyren /etc/systemd/system /etc/default/grub.d /usr/local/bin
+  rm -rf /etc/nyren /var/lib/nyren /run/nyren /usr/local/lib/nyren
+  mkdir -p /etc/nyren /var/lib/nyren /run/nyren /etc/systemd/system /etc/default/grub.d /usr/local/bin /usr/local/lib/nyren
   cp "$stubs/nyrend" /usr/local/bin/nyrend
+  # install.sh places a matching uninstall.sh here for offline teardown; uninstall removes it last.
+  : > /usr/local/lib/nyren/uninstall.sh
   : > /etc/systemd/system/nyrend.service
   : > /etc/systemd/system/nyren.slice
   : > /etc/default/grub.d/99-nyren-lsm.cfg
@@ -49,6 +51,7 @@ check "--release-all is invoked while the binary still exists" 'grep -q "nyrend 
 check "the unit is disabled" 'grep -q "systemctl disable nyrend" "$log"'
 check "the binary, config, state and unit files are removed" '[ ! -e /usr/local/bin/nyrend ] && [ ! -e /etc/nyren ] && [ ! -e /var/lib/nyren ] && [ ! -e /etc/systemd/system/nyrend.service ] && [ ! -e /etc/systemd/system/nyren.slice ]'
 check "the installer override (licence.conf) and its now-empty dir are removed (D3)" '[ ! -e /etc/systemd/system/nyrend.service.d/licence.conf ] && [ ! -e /etc/systemd/system/nyrend.service.d ]'
+check "the host's offline uninstall copy and its lib dir are removed" '[ ! -e /usr/local/lib/nyren/uninstall.sh ] && [ ! -e /usr/local/lib/nyren ]'
 check "the grub drop-in file itself is removed (D7), not just the note printed" '[ ! -e /etc/default/grub.d/99-nyren-lsm.cfg ]'
 check "the reboot/grub note IS printed when the grub drop-in existed (D7)" 'grep -q "run update-grub and reboot" "$work/out"'
 

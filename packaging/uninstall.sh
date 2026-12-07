@@ -109,10 +109,12 @@ grub_dropin=/etc/default/grub.d/99-nyren-lsm.cfg
 # -e is false for a dangling symlink; -L catches that too, so a symlinked drop-in still counts.
 had_grub_dropin=0
 { [ -e "$grub_dropin" ] || [ -L "$grub_dropin" ]; } && had_grub_dropin=1
-rm -f /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice "$grub_dropin"
-# Print the reboot/grub note NOW, right after the drop-in is gone, not at the end: a later removal
-# that fails (e.g. a read-only mount under /var/lib/nyren) would otherwise exit under `set -e`
-# before the end, and a retry — the drop-in already gone — would never print it.
+rm -f /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice
+# Remove the grub drop-in in its OWN rm, immediately before the note — not bundled with the unit
+# files (whose rm could fail first on a read-only mount, delete the drop-in, and exit under `set -e`
+# before the note) and not at the end (a later removal that fails would also skip it). Either way a
+# retry would find the drop-in already gone and never print the reminder.
+rm -f "$grub_dropin"
 if [ "$had_grub_dropin" = 1 ]; then
   echo "uninstall.sh: --self-protect had added bpf to the kernel LSM list; that persists until the next"
   echo "  boot. Its grub drop-in ($grub_dropin) has been removed, so run update-grub and reboot to drop it."

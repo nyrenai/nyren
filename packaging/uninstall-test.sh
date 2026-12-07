@@ -67,6 +67,18 @@ if run > "$work/out" 2>&1; then ok "uninstall exits 0 with an operator drop-in p
 check "the installer's licence.conf is removed" '[ ! -e /etc/systemd/system/nyrend.service.d/licence.conf ]'
 check "the operator's own drop-in and the dir are KEPT (not rm -rf'd)" '[ -e /etc/systemd/system/nyrend.service.d/10-limits.conf ] && [ -d /etc/systemd/system/nyrend.service.d ]'
 
+# --- 1d) nyrend.service.d is a SYMLINK to a shared dir: uninstall must NOT delete through it. ---
+setup
+rm -rf /etc/systemd/system/nyrend.service.d
+mkdir -p /etc/systemd/system/shared-dropins
+: > /etc/systemd/system/shared-dropins/licence.conf
+: > /etc/systemd/system/shared-dropins/other.conf
+ln -s /etc/systemd/system/shared-dropins /etc/systemd/system/nyrend.service.d
+if run > "$work/out" 2>&1; then ok "uninstall exits 0 with a symlinked override dir"; else not_ok "uninstall exits 0 with a symlinked override dir"; fi
+check "a symlinked override dir is NOT followed: the shared target's files survive" '[ -e /etc/systemd/system/shared-dropins/licence.conf ] && [ -e /etc/systemd/system/shared-dropins/other.conf ]'
+rm -f /etc/systemd/system/nyrend.service.d
+rm -rf /etc/systemd/system/shared-dropins
+
 # --- 2) --release-all fails: ABORT, and KEEP the binary + state + unit files (nothing removed). ---
 setup
 export NYREN_FAKE_RELEASE_RC=1

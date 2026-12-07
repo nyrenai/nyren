@@ -106,23 +106,29 @@ fi
 # Note whether --self-protect's grub drop-in was ever placed, so the reboot note below prints ONLY
 # when it was: an install without --self-protect never creates it, so the note was noise there.
 grub_dropin=/etc/default/grub.d/99-nyren-lsm.cfg
-had_grub_dropin=0
 # -e is false for a dangling symlink; -L catches that too, so a symlinked drop-in still counts.
+had_grub_dropin=0
 { [ -e "$grub_dropin" ] || [ -L "$grub_dropin" ]; } && had_grub_dropin=1
 rm -f /etc/systemd/system/nyrend.service /etc/systemd/system/nyren.slice "$grub_dropin"
+# Print the reboot/grub note NOW, right after the drop-in is gone, not at the end: a later removal
+# that fails (e.g. a read-only mount under /var/lib/nyren) would otherwise exit under `set -e`
+# before the end, and a retry — the drop-in already gone — would never print it.
+if [ "$had_grub_dropin" = 1 ]; then
+  echo "uninstall.sh: --self-protect had added bpf to the kernel LSM list; that persists until the next"
+  echo "  boot. Its grub drop-in ($grub_dropin) has been removed, so run update-grub and reboot to drop it."
+fi
 # Remove the hosted installer's override (nyrend.service.d/licence.conf — an EnvironmentFile
 # *reference*, not the key; the key is in /etc/nyren/licence.env, removed below with /etc/nyren),
 # then rmdir the directory ONLY if it is now empty, so an operator's own `systemctl edit nyrend`
-# drop-ins in the same standard override dir are preserved.
-rm -f /etc/systemd/system/nyrend.service.d/licence.conf
-rmdir /etc/systemd/system/nyrend.service.d 2>/dev/null || true
+# drop-ins in the same standard override dir are preserved. Skip entirely when the override dir is
+# a SYMLINK: an operator may have pointed it at a shared drop-in dir, which is not ours to touch.
+svc_d=/etc/systemd/system/nyrend.service.d
+if [ -d "$svc_d" ] && [ ! -L "$svc_d" ]; then
+  rm -f "$svc_d/licence.conf"
+  rmdir "$svc_d" 2>/dev/null || true
+fi
 "$systemctl" daemon-reload 2>/dev/null || true
 rm -f "$bin"
 rm -rf /etc/nyren /var/lib/nyren /run/nyren
 
-if [ "$had_grub_dropin" = 1 ]; then
-  echo "uninstall.sh: nyrend removed. --self-protect had added bpf to the kernel LSM list; that persists until"
-  echo "  the next boot. Its grub drop-in ($grub_dropin) has been removed, so run update-grub and reboot to drop it."
-else
-  echo "uninstall.sh: nyrend removed."
-fi
+echo "uninstall.sh: nyrend removed."

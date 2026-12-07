@@ -497,13 +497,14 @@ impl Undone {
         }
     }
 
-    fn redo(&self) -> std::io::Result<()> {
-        // Every re-freeze / re-stop goes through the contain owner (the one module allowed to
-        // write a freezer knob or signal), so the stray-caller test stays green.
+    /// Re-asserts through the contain owner, which re-freezes/re-stops ONLY while the executor
+    /// still holds `incident` (checked under the executor lock, atomic with the write/signal), so
+    /// a control-plane Thaw in the reconcile gap is never undone. `Ok(false)` = no longer held.
+    fn redo(&self, c: &CrateContain, incident: &str) -> std::io::Result<bool> {
         match self {
-            Undone::Thawed(d) => contain::reassert_freeze(d),
-            Undone::MovedOut(d, pid) => contain::reassert_move(d, *pid as i32),
-            Undone::Resumed(pid) => contain::reassert_stop(*pid as i32),
+            Undone::Thawed(d) => c.reassert_freeze(incident, d),
+            Undone::MovedOut(d, pid) => c.reassert_move(incident, d, *pid as i32),
+            Undone::Resumed(pid) => c.reassert_stop(incident, *pid as i32),
         }
     }
 }
@@ -540,9 +541,14 @@ fn zombie(pid: u32) -> bool {
 impl Pipeline {
     /// Needs a tokio runtime when a control plane is set.
     pub fn new(opts: Options) -> Self {
-        let contain = Arc::new(Mutex::new(CrateContain::new(
+        // Take back the holds a previous run persisted, so a restart (upgrade, crash,
+        // `systemctl restart`) never orphans a stopped process or a frozen unit. Adopt-only and
+        // signal-free; the report drives the re-announce and the dropped/corrupt reporting below.
+        let (contain, reconcile) = CrateContain::restore(
             opts.profile.incident_hook.clone(),
-        )));
+            PathBuf::from("/var/lib/nyren/held.state"),
+        );
+        let contain = Arc::new(Mutex::new(contain));
         let evidence = Arc::new(Registry::new(
             &opts.profile.evidence,
             STORE_ROOT,
@@ -657,6 +663,10 @@ impl Pipeline {
             None => eprintln!("nyrend: judge none: only rules and guards freeze"),
         }
         let judge = judge.map(|(tx, _)| tx);
+        // Take the re-adopted holds into the live bookkeeping (mark them held for verdicts +
+        // self-protection, rebuild their incidents) and re-announce them; report what was
+        // dropped or moved aside.
+        shared.reconcile_startup(reconcile);
         let counters = shared
             .uplink
             .as_ref()
@@ -1016,6 +1026,13 @@ impl Pipeline {
         self.unit_cache.clear();
         self.shared.evidence.tick();
         self.shared.expire_holds();
+        // Re-check any holds that were pending at startup (target not yet stopped/frozen):
+        // adopt those now held, drop+report those past the window.
+        let pending = self.shared.contain.lock().unwrap().retry_pending();
+        if !pending.readopted.is_empty() || !pending.dropped.is_empty() || !pending.lost.is_empty()
+        {
+            self.shared.apply_reconcile(pending);
+        }
         let old = mono_ns().saturating_sub(300_000_000_000);
         self.shared
             .stamps
@@ -1217,7 +1234,8 @@ impl Out {
     /// Ends a pre-verdict hold; returns whether one in the caller's name was in effect. `resume`
     /// requests SIGCONT; `expect_start` is the flagged candidate's start, so a late verdict for an
     /// exited candidate never releases a hold a reused pid now carries. The actual SIGCONT fires
-    /// only if an incident does not hold this pid (via [`Out::resume_gated`]).
+    /// only if the executor does not hold this pid AND no pending record is waiting to adopt it
+    /// (via [`Out::resume_gated`] → `holds_pid`).
     fn unhold(&self, pid: u32, resume: bool, expect_start: Option<u64>, why: &str) -> bool {
         let r = if resume {
             // Blocking E is fine on the verdict/judge path (already serialized through the executor).
@@ -1238,7 +1256,7 @@ impl Out {
 
     /// Holds without a verdict in time are resumed: a stuck model never leaves anything paused.
     /// Each expired pid is gated against the executor before its SIGCONT (never resume a pid an
-    /// incident has adopted onto its own hold).
+    /// incident has adopted onto its own hold, or one a pending record is waiting to adopt).
     fn expire_holds(&self) {
         let Some(limit) = self.hold else {
             return;
@@ -1527,6 +1545,157 @@ impl Out {
         self.send(Some(inc), EventBody::Contained(contained), true);
     }
 
+    /// Brings the holds a previous run persisted (taken back by the executor at startup) into
+    /// the live bookkeeping: marks each held in the uplink so a control-plane verdict routes to
+    /// it and self-protection re-asserts it, rebuilds its incident (primary + any siblings)
+    /// under a synthetic root, and re-announces it with a `contained`/"readopted" event so the
+    /// control plane re-sends its decision for an incident it resolved while we were down. What
+    /// could not be taken back (gone, reused, recreated, present but not held) or a corrupt file
+    /// is reported, never signalled.
+    fn reconcile_startup(&self, report: contain::Reconcile) {
+        self.apply_reconcile(report);
+    }
+
+    /// Brings a reconcile delta (from startup or from a tick's pending retry) into the live
+    /// bookkeeping: mark each re-adopted incident held, rebuild its incident, re-announce it;
+    /// report incidents whose holds were lost at a reboot; log dropped/unreadable records.
+    fn apply_reconcile(&self, report: contain::Reconcile) {
+        if let Some(aside) = &report.moved_aside {
+            eprintln!(
+                "nyrend: held-state file unreadable, moved to {}; no holds re-adopted from it",
+                aside.display()
+            );
+        }
+        if report.dropped_lines > 0 {
+            eprintln!(
+                "nyrend: {} unparseable held-state line(s) dropped",
+                report.dropped_lines
+            );
+        }
+        for d in &report.dropped {
+            eprintln!("nyrend: held record not re-adopted: {d}");
+        }
+        for inc in &report.lost_at_reboot {
+            // The hold died at a reboot; tell the control plane so it marks the incident's
+            // containment lost (operator-driven — it is never auto-re-frozen by name).
+            self.hold_lost_event(
+                inc,
+                "containment lost at reboot; target may be running again",
+            );
+            eprintln!("nyrend: hold for incident {inc} was lost at a reboot; reported");
+        }
+        for inc in &report.lost {
+            // The hold could not be re-established (record dropped: target gone/reused, or never
+            // reached the held state within the window). Never drop it silently — report it so
+            // the control plane learns containment is gone rather than it vanishing quietly.
+            self.hold_lost_event(
+                inc,
+                "containment could not be re-established after a restart",
+            );
+            eprintln!("nyrend: hold for incident {inc} could not be re-established; reported");
+        }
+        for inc in &report.sibling_lost {
+            // The incident's primary survived, but a sibling hold could not be re-adopted (e.g. an
+            // admin resumed it while the daemon was down). Report it against the still-open
+            // incident so the control plane knows that sibling is no longer contained — it would
+            // otherwise run uncovered, since it never re-enters the incident's held set.
+            self.hold_lost_event(
+                inc,
+                "a sibling hold could not be re-established after a restart",
+            );
+            eprintln!(
+                "nyrend: a sibling of held incident {inc} could not be re-established; reported"
+            );
+        }
+        for r in &report.readopted {
+            let Some(primary) = r.targets.first() else {
+                continue;
+            };
+            // Re-check the executor STILL holds this incident: a control-plane Thaw can land in the
+            // gap between the executor adopting it (restore at startup, or retry_pending in a tick)
+            // and this bookkeeping. If it was thawed meanwhile, do NOT re-mark it held or re-open
+            // it — otherwise tamper re-assert would re-stop a process the executor no longer holds,
+            // and a later verdict would be refused ("not frozen by us"). The thaw already handled
+            // it correctly.
+            if !self.contain.lock().unwrap().holds_incident(&r.incident) {
+                eprintln!(
+                    "nyrend: incident {} was thawed during reconcile; not re-marked",
+                    r.incident
+                );
+                continue;
+            }
+            if let Some(u) = &self.uplink {
+                u.mark_held(&r.incident);
+            }
+            // contain::Target and the uplink Target are distinct structs with the same fields.
+            let primary = Target {
+                pid: primary.pid,
+                comm: primary.comm.clone(),
+                unit: primary.unit.clone(),
+                start: primary.start,
+            };
+            let root = format!("readopted:{}", r.incident);
+            self.open(&root, &r.incident, &primary, true);
+            // Absorbed siblings (pid-only) rejoin the same incident, so tamper re-assert covers
+            // every held pid.
+            if let Some(Tree::Open(inc)) = self.trees.lock().unwrap().get_mut(&root) {
+                for t in r.targets.iter().skip(1) {
+                    if let Some(pid) = t.pid.filter(|p| *p > 0) {
+                        inc.absorb_pid(pid as u32, t.start);
+                    }
+                }
+            }
+            self.readopted_event(&r.incident, &primary);
+            eprintln!(
+                "nyrend: re-adopted held incident {} across a restart",
+                r.incident
+            );
+        }
+    }
+
+    /// Re-announces a re-adopted hold to the control plane, reusing the existing `contained`
+    /// event (a new `readopted` action, no host detail beyond what `contained` already carries),
+    /// so an old control plane accepts it and a current one can re-send its recorded decision.
+    fn readopted_event(&self, inc: &str, target: &Target) {
+        let what = match (&target.unit, target.pid) {
+            (Some(u), _) => u.clone(),
+            (None, Some(pid)) => format!("pid {pid}"),
+            _ => "held target".into(),
+        };
+        let contained = Contained {
+            action: "readopted".into(),
+            target: what,
+            trace: None,
+            timings: None,
+            // A re-announce does not assert a thaw policy — it only says the hold still stands,
+            // so the control plane re-sends the decision it recorded (whatever its thawability).
+            thawable: None,
+            actor: Some("vm".into()),
+            reason: Some("held across a daemon restart; re-adopted and re-announced".into()),
+            fp_check: None,
+            validated: None,
+        };
+        self.send(Some(inc), EventBody::Contained(contained), true);
+    }
+
+    /// Tells the control plane a hold was lost at a reboot (the target is running again), reusing
+    /// the existing `contained` event with a `hold_lost` action. The control plane keeps the
+    /// incident open and marks its containment lost; it is never treated as resolved.
+    fn hold_lost_event(&self, inc: &str, reason: &str) {
+        let contained = Contained {
+            action: "hold_lost".into(),
+            target: "held target".into(),
+            trace: None,
+            timings: None,
+            thawable: None,
+            actor: Some("vm".into()),
+            reason: Some(reason.into()),
+            fp_check: None,
+            validated: None,
+        };
+        self.send(Some(inc), EventBody::Contained(contained), true);
+    }
+
     /// True the first time a pid is escalated.
     fn claim(&self, pid: u32) -> bool {
         self.frozen.lock().unwrap().insert(pid)
@@ -1686,8 +1855,18 @@ impl Out {
             let (action, reason) = if kill_switch {
                 ("undone", format!("{what}; kill switch set, not re-frozen"))
             } else {
-                match u.redo() {
-                    Ok(()) => ("refreeze", format!("{what}; re-frozen")),
+                // Re-assert under the executor lock; the owner skips it if the incident is no
+                // longer held (e.g. a control-plane Thaw landed in the reconcile gap).
+                let r = {
+                    let c = self.contain.lock().unwrap();
+                    u.redo(&c, &inc)
+                };
+                match r {
+                    Ok(true) => ("refreeze", format!("{what}; re-frozen")),
+                    Ok(false) => (
+                        "undone",
+                        format!("{what}; incident no longer held (thawed), not re-frozen"),
+                    ),
                     Err(e) => ("refreeze_failed", format!("{what}; re-freeze failed: {e}")),
                 }
             };
@@ -2249,9 +2428,18 @@ fn print_event(ev: &Event) {
 
 /// Six random hex digits, fresh per daemon start.
 fn run_id() -> String {
+    // At least 128 bits of randomness: a run id must not collide with one a previous run
+    // persisted in a held record, or a stale pending incident could merge into a fresh incident
+    // that reused the id. The kernel uuid is 128 random bits; the fallback mixes the wall-clock
+    // nanoseconds with the pid (time + start, distinct per run) when /proc is unavailable.
     fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .map(|u| u.chars().filter(char::is_ascii_hexdigit).take(6).collect())
-        .unwrap_or_else(|_| format!("{:06x}", std::process::id() & 0xff_ffff))
+        .map(|u| u.chars().filter(char::is_ascii_hexdigit).take(32).collect())
+        .unwrap_or_else(|_| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            format!("{:032x}", nanos ^ ((std::process::id() as u128) << 96))
+        })
 }
 
 fn now() -> String {
@@ -2448,13 +2636,16 @@ mod tests {
         uplink: Option<Uplink>,
         fp: Option<fpcheck::FpCfg>,
     ) -> Out {
+        let cgroup_root: PathBuf = cgroup_root.into();
         Out {
             vm_id: "vm".into(),
             vm_short: "vm".into(),
             run: "run".into(),
             seq: Mutex::new((0, 0)),
             uplink,
-            contain: Arc::new(Mutex::new(CrateContain::default())),
+            // The executor shares the Out's cgroup root, so a unit freeze/reassert in a scratch
+            // cgroup tree is recognised (default `/proc` is kept for pid identity checks).
+            contain: Arc::new(Mutex::new(CrateContain::for_test(cgroup_root.clone()))),
             print: false,
             dry_run: false,
             mode: decide::Mode::RulesThenModel,
@@ -2466,7 +2657,7 @@ mod tests {
             stamps: Mutex::new(HashMap::new()),
             hold: None,
             core: Mutex::new(HashMap::new()),
-            cgroup_root: cgroup_root.into(),
+            cgroup_root,
             sink: Some(Mutex::new(Vec::new())),
             fp,
             evidence: Arc::new(Registry::new(
@@ -2625,6 +2816,33 @@ mod tests {
         );
         child.kill().ok();
         child.wait().ok();
+    }
+
+    /// A control-plane Thaw landing AFTER the executor adopted an incident but BEFORE
+    /// apply_reconcile runs (the restore-vs-uplink / retry-vs-apply gap): the executor no longer
+    /// holds it, so apply_reconcile must skip it — no tree re-opened (so tamper re-assert cannot
+    /// re-stop a process the executor released), nothing left stuck.
+    #[test]
+    fn a_thaw_between_adopt_and_apply_is_not_re_marked_or_re_opened() {
+        let out = out();
+        // The executor (CrateContain::default) holds nothing, as if "i1" was just thawed.
+        let report = contain::Reconcile {
+            readopted: vec![contain::Readopted {
+                incident: "i1".into(),
+                targets: vec![contain::Target {
+                    pid: Some(424242),
+                    comm: Some("x".into()),
+                    unit: None,
+                    start: Some(1),
+                }],
+            }],
+            ..Default::default()
+        };
+        out.apply_reconcile(report);
+        assert!(
+            out.trees.lock().unwrap().is_empty(),
+            "a thawed incident must not be re-opened for reassert"
+        );
     }
 
     /// A guard freeze is followed by a `contained` carrying the model's verdict and its times.
@@ -3279,13 +3497,19 @@ mod tests {
         let dir = root.join("system.slice/harness-svc.service");
         fs::create_dir_all(&dir).unwrap();
         let out = out_at(&root);
-        fs::write(dir.join("cgroup.freeze"), "1").unwrap();
+        // Start thawed so the executor freeze actually writes "1" and records the hold (a knob
+        // already reading "1" would be treated as "frozen, not by us" and nothing held).
+        fs::write(dir.join("cgroup.freeze"), "0").unwrap();
         let unit = Target {
             pid: None,
             comm: None,
             unit: Some("harness-svc.service".into()),
             start: None,
         };
+        // Hold the incident in the executor: tamper re-assert only re-freezes an incident the
+        // owner still holds (a control-plane Thaw clears the hold and stops re-assertion).
+        out.contain.lock().unwrap().freeze("inc-1", &unit).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "1");
         out.open("unit:harness-svc.service", "inc-1", &unit, true);
 
         out.reassert(false);
@@ -3316,6 +3540,43 @@ mod tests {
         out.reassert(true);
         assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "0");
         assert_eq!(out.undone.load(Ordering::Relaxed), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tamper_reassert_skips_an_incident_the_executor_no_longer_holds() {
+        // A control-plane Thaw landed in the reconcile gap: the executor no longer holds the
+        // incident, but a tree is still open and the cgroup reads thawed. Tamper re-assert must
+        // NOT re-stop it — the owner refuses because the incident is not held.
+        let root = std::env::temp_dir().join(format!("nyrend-notheld-{}", std::process::id()));
+        let dir = root.join("system.slice/thawed-svc.service");
+        fs::create_dir_all(&dir).unwrap();
+        let out = out_at(&root);
+        fs::write(dir.join("cgroup.freeze"), "0").unwrap();
+        let unit = Target {
+            pid: None,
+            comm: None,
+            unit: Some("thawed-svc.service".into()),
+            start: None,
+        };
+        // Tree open, but the executor does NOT hold inc-2 (it was thawed).
+        out.open("unit:thawed-svc.service", "inc-2", &unit, true);
+        out.reassert(false);
+        out.reassert(false);
+        // Nothing re-frozen.
+        assert_eq!(
+            fs::read_to_string(dir.join("cgroup.freeze")).unwrap(),
+            "0",
+            "a not-held incident must not be re-frozen"
+        );
+        let sent = out.sink.as_ref().unwrap().lock().unwrap();
+        if let Some(EventBody::Contained(c)) = sent.last().map(|e| e.body.clone()) {
+            assert_ne!(
+                c.action, "refreeze",
+                "a not-held incident must not report a refreeze"
+            );
+        }
+        drop(sent);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -286,6 +286,13 @@ impl Uplink {
         lock(&self.shared.frozen).contains(incident_id)
     }
 
+    /// Marks an incident held without freezing anything: for a hold the executor took back from
+    /// a previous run at startup, so a control-plane verdict routes to it and self-protection
+    /// re-asserts it, exactly as if this run had frozen it.
+    pub fn mark_held(&self, incident_id: &str) {
+        lock(&self.shared.frozen).insert(incident_id.to_owned());
+    }
+
     pub fn set_enforcing(&self, on: bool) {
         self.shared.enforcing.store(on, Ordering::Relaxed);
     }

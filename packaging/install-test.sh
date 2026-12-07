@@ -17,7 +17,7 @@ pkg=$work/packaging
 stubs=$work/stubs
 log=$work/log
 mkdir -p "$pkg" "$stubs"
-cp -r "$src/install.sh" "$src/nyrend.env.in" "$src/nyrend.service" "$src/nyren.slice" "$src/profiles" "$pkg/"
+cp -R "$src/install.sh" "$src/nyrend.env.in" "$src/nyrend.service" "$src/nyren.slice" "$src/profiles" "$pkg/"
 printf '#!/bin/sh\necho nyrend\n' > "$pkg/nyrend"
 echo GGUFlocal > "$work/local.gguf"
 echo GGUFspaced > "$work/nyren-1 preview.gguf"

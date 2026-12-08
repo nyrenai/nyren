@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install nyrend on Ubuntu 24.04 and start it. Idempotent.
-# usage: sudo ./install.sh [--check] [--skip-preflight] [--force] [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [model path or URL] [control plane host:port | wss://host/path]
+# usage: sudo ./install.sh [--check] [--skip-preflight] [--force] [--profile strict|boat|rules-only-wide] [--self-protect] [--licence <key>] [--model-sha256 <hex>] [granite | model path or URL] [control plane host:port | wss://host/path]
 # Before writing anything it checks that this host can run nyrend (BTF, kernel 5.8 or later, not
 # in a container) and, with --self-protect, that grub can take the LSM list; on a failure it writes
 # nothing and says what is missing. --check runs only those checks. --skip-preflight is for image
@@ -13,7 +13,8 @@
 # The profile (packaging/profiles/<name>.toml) says what this host runs on purpose; default strict,
 # or boat on a Boat sandbox (ascii-agent.service).
 # --self-protect turns on BPF-LSM self-protection (--enforce) and adds bpf to the kernel's LSM list.
-# The model defaults to Granite 4.0 350M Q4_K_M, downloaded from the vendor when no model is installed yet.
+# The model defaults to Nyren-1 Q4_K_M, downloaded from Hugging Face when no model is installed yet.
+# `install.sh granite` installs the smaller previous default (Granite 4.0 350M Q4_K_M) for small VMs.
 # A model given here always replaces the installed one; --model-sha256 <hex> checks it first.
 # The model keeps its file name under /var/lib/nyren (nyrend picks its default threshold by that name)
 # and NYREN_MODEL in /etc/nyren/nyrend.env points at it.
@@ -54,10 +55,18 @@ done
 for arg in "$@"; do
   case "$arg" in -?*) die "options go before the model and the control plane: $arg" ;; esac
 done
-default_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q4_K_M.gguf
-default_model_sha256=771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52
+default_model=https://huggingface.co/nyren/nyren-1/resolve/62f30c9e812feef7a7d21a258bd4014406d639c5/nyren-1-Q4_K_M.gguf
+default_model_sha256=c2216544af0df1860b13a805398fa8a979f2159e5eee833679d0f10810174fd2
+# The smaller previous default, for VMs too small for Nyren-1: `install.sh granite` installs it.
+granite_model=https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q4_K_M.gguf
+granite_model_sha256=771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52
 model=${1:-}
 control_plane=${2:-}
+# `granite` is a shorthand for the pinned Granite URL + checksum (the smaller previous default).
+if [ "$model" = granite ]; then
+  model=$granite_model
+  model_sha256=$granite_model_sha256
+fi
 [ -z "$model_sha256" ] || [ -n "$model" ] || die "--model-sha256 checks a model given after it"
 
 # A Boat sandbox: systemd is running and ascii-agent.service has a unit file. In a chroot (an image
@@ -164,6 +173,34 @@ if [ -n "$preflight" ]; then
     fi
   elif [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
     missing+=("this is a container: nyrend loads eBPF programs into the kernel and runs on the VM or host itself")
+  fi
+fi
+# Memory / disk advisory (never blocks): Nyren-1 Q4_K_M needs ~0.9 GiB resident to load (measured on a
+# 4-vCPU VM, ~0.87 GiB) and ~520 MiB of disk under /var/lib/nyren. Warn when the host is too small so
+# the default model will not load (nyrend then runs on rules and guards). Granite 4.0 350M is far
+# smaller: install it on a small VM with `./install.sh granite`.
+if [ -n "$preflight" ]; then
+  # Which model this run would actually download: the Nyren-1 default (nothing given and none
+  # installed, or the default URL asked for by name), or Granite via the keyword. A custom model, or
+  # a re-run that keeps the installed one, has unknown/own size and gets no advisory.
+  have=$( { sed -n 's/^NYREN_MODEL=[[:space:]]*//p' /etc/nyren/nyrend.env 2>/dev/null | tail -n 1 | sed 's/[[:space:]]*$//; s/^["'"'"']//; s/["'"'"']$//'; } || true)
+  adv=
+  mdl=; need_mib=0; disk_mib=0
+  if [ "$model" = "$granite_model" ]; then
+    adv=1; mdl="Granite 4.0 350M Q4_K_M"; need_mib=512; disk_mib=300
+  elif [ "$model" = "$default_model" ] || { [ -z "$model" ] && { [ -z "$have" ] || [ ! -s "$have" ]; }; }; then
+    adv=1; mdl="Nyren-1 Q4_K_M"; need_mib=1024; disk_mib=600
+  fi
+  if [ -n "$adv" ]; then
+    memkb=$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\).*/\1/p' "${NYREN_MEMINFO:-$proc/meminfo}" 2>/dev/null || true)
+    if [ -n "$memkb" ] && [ "$memkb" -lt $((need_mib * 1024)) ]; then
+      echo "install.sh: note: this host has $((memkb / 1024)) MiB of RAM; the model ($mdl) needs about $need_mib MiB to load. It may not load, leaving nyrend on rules and guards only." >&2
+      [ "$mdl" = "Granite 4.0 350M Q4_K_M" ] || echo "install.sh: note: for a small VM install the smaller previous default: ./install.sh granite" >&2
+    fi
+    availkb=$(df -Pk /var/lib 2>/dev/null | awk 'NR==2{print $4}' || true)
+    if [ -n "$availkb" ] && [ "$availkb" -lt $((disk_mib * 1024)) ]; then
+      echo "install.sh: note: only $((availkb / 1024)) MiB free under /var/lib; the model download needs about $disk_mib MiB." >&2
+    fi
   fi
 fi
 if [ -n "$self_protect" ]; then

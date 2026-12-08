@@ -29,7 +29,7 @@ curl -fsSL https://nyren.ai/install.sh | NYREN_LICENCE_KEY=<key> sh
 ## How it runs
 
 - **Decisions.** Rules freeze first, then the local model judges everything else (`rules-then-model`, the default). `rules-only`, `advisory` and `model-only` are set with `decision_mode` in `/etc/nyren/profile.toml`. Host guards freeze in every mode.
-- **Model.** One GGUF model on the CPU through llama.cpp; the default is [IBM Granite 4.0 350M](https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF). If it does not load, rules and guards keep running.
+- **Model.** One GGUF model on the CPU through llama.cpp; the default is [Nyren-1](https://huggingface.co/nyren/nyren-1). If it does not load, rules and guards keep running.
 - **Profiles.** `strict` (the default), `boat` and `rules-only-wide`, in [`packaging/profiles`](packaging/profiles).
 - **Self-protection.** `--self-protect` makes the kernel refuse attempts to kill, trace or tamper with nyrend (BPF-LSM, active after a reboot). Kill switch: `touch /run/nyren/disable-enforce`.
 - **What leaves the VM.** The raw kernel event stream stays on the VM. nyrend only dials out, and sends heartbeats, incident reports (processes, command lines, files, network addresses) and, for an open incident, the false-positive check and read-only evidence answers. `fp_check = "off"` and `[evidence] access = "off"` turn the last two off.

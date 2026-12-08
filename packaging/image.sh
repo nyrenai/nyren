@@ -14,7 +14,9 @@ model_sha256=${MODEL_SHA256:-}
 model_name=${model_url%%[?#]*}
 model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
 case "$model_name" in ''|.*) model_name=model.gguf ;; esac
-license_url=https://www.apache.org/licenses/LICENSE-2.0.txt
+# The model's licence files sit beside the model in its Hugging Face repo at the same pinned commit.
+model_docs=${model_url%/*}
+model_licences="LICENSE NOTICE LICENSE-BASE-APACHE-2.0"
 lsm=lockdown,capability,landlock,yama,apparmor,bpf
 name=nyren-ubuntu-24.04-amd64
 
@@ -40,16 +42,25 @@ if [ ! -s "$model_cache/$model_name" ]; then
   mv "$model_cache/$model_name.part" "$model_cache/$model_name"
 fi
 [ -z "$model_sha256" ] || echo "$model_sha256  $model_cache/$model_name" | sha256sum -c --quiet
-[ -s "$cache/LICENSE-2.0.txt" ] || curl -fsSL -o "$cache/LICENSE-2.0.txt" "$license_url"
+# The model's own licence text (Nyren Community Licence for Nyren-1, plus NOTICE and the base-model
+# Apache licence), cached beside the model and written only once complete. Best-effort: a custom
+# MODEL_URL whose repo has no such file simply ships without it.
+for f in $model_licences; do
+  [ -s "$model_cache/$f" ] && continue
+  if curl -fsSL -o "$model_cache/$f.part" "$model_docs/$f"; then
+    mv "$model_cache/$f.part" "$model_cache/$f"
+  else
+    rm -f "$model_cache/$f.part"
+    echo "image.sh: note: $model_docs/$f not available, skipping" >&2
+  fi
+done
 
 cp -R "$root/dist/nyrend" "$root/dist/nyrend.service" "$root/dist/nyren.slice" "$root/dist/nyrend.env.in" "$root/dist/install.sh" "$root/dist/uninstall.sh" "$root/dist/profiles" "$stage/"
 mkdir "$stage/model"
 cp "$model_cache/$model_name" "$stage/model/$model_name"
-{
-  echo "Granite 4.0 350M (Q4_K_M GGUF) by IBM, licensed under the Apache License 2.0 (LICENSE.granite)."
-  echo "Source: $model_url"
-} > "$stage/NOTICE.granite"
-cp "$cache/LICENSE-2.0.txt" "$stage/LICENSE.granite"
+for f in $model_licences; do
+  if [ -s "$model_cache/$f" ]; then cp "$model_cache/$f" "$stage/$f.nyren-1"; fi
+done
 echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT lsm=$lsm\"" > "$stage/99-nyren-lsm.cfg"
 
 work=$out/$name.qcow2
@@ -62,7 +73,7 @@ sudo LIBGUESTFS_BACKEND=direct virt-customize -a "$work" --no-network \
   --copy-in "$stage:/tmp" \
   --run-command 'growpart /dev/sda 1 && resize2fs /dev/sda1' \
   --run-command "NYREN_NO_START=1 /tmp/image-stage/install.sh --skip-preflight --profile strict /tmp/image-stage/model/$model_name" \
-  --run-command 'install -m 0644 /tmp/image-stage/LICENSE.granite /tmp/image-stage/NOTICE.granite /var/lib/nyren/' \
+  --run-command 'for f in /tmp/image-stage/*.nyren-1; do if [ -e "$f" ]; then install -m 0644 "$f" /var/lib/nyren/ || exit 1; fi; done' \
   --run-command 'install -m 0644 /tmp/image-stage/99-nyren-lsm.cfg /etc/default/grub.d/99-nyren-lsm.cfg && update-grub' \
   --run-command 'rm -rf /tmp/image-stage' \
   --run-command 'truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id' \

@@ -17,28 +17,28 @@ model_line_re() {
 }
 
 if [ "${1:-}" = --self-test ]; then
-  m=granite-4.0-350m-Q4_K_M.gguf
-  re=$(model_line_re "$m" 0.9)
+  m=nyren-1-Q4_K_M.gguf
+  re=$(model_line_re "$m" 0.967)
   fail=0
   check() {
     if grep -qE "$re" <<<"$2"; then got=accept; else got=reject; fi
     [ "$got" = "$1" ] || { echo "image-test --self-test: should $1: $2" >&2; fail=1; }
   }
-  check accept "run: nyrend: model $m loaded in 1515 ms, threshold 0.9"
-  check accept "run: nyrend: model $m (226 MiB) loaded in 1515 ms, threshold 0.9"
-  check accept "run: nyrend: model $m (226 MiB) (q4) loaded in 1515 ms, threshold 0.9"
-  check reject "run: nyrend: model $m (226 MiB) loaded in 1515 ms, threshold 0.95"
-  check reject "run: nyrend: model $m (226 MiB) loaded in 1515 ms, threshold 0.8"
-  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.9, failed"
+  check accept "run: nyrend: model $m loaded in 1515 ms, threshold 0.967"
+  check accept "run: nyrend: model $m (505 MiB) loaded in 1515 ms, threshold 0.967"
+  check accept "run: nyrend: model $m (505 MiB) (q4) loaded in 1515 ms, threshold 0.967"
+  check reject "run: nyrend: model $m (505 MiB) loaded in 1515 ms, threshold 0.95"
+  check reject "run: nyrend: model $m (505 MiB) loaded in 1515 ms, threshold 0.8"
+  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.967, failed"
   check reject "run: nyrend: model $m loaded in 1515 ms"
-  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.95, threshold 0.9"
-  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.9 (fallback)"
-  check reject "run: nyrend: model $m loaded in  ms, threshold 0.9"
-  check reject "run: nyrend: model $m failed loaded in 1515 ms, threshold 0.9"
-  check reject "run: nyrend: model x$m loaded in 1515 ms, threshold 0.9"
-  check reject "run: nyrend: model $m.part loaded in 1515 ms, threshold 0.9"
-  check reject "run: nyrend: model granite-4X0-350m-Q4_K_M.gguf loaded in 1515 ms, threshold 0.9"
-  check reject "run: nyrend: model other.gguf loaded in 1515 ms, threshold 0.9"
+  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.95, threshold 0.967"
+  check reject "run: nyrend: model $m loaded in 1515 ms, threshold 0.967 (fallback)"
+  check reject "run: nyrend: model $m loaded in  ms, threshold 0.967"
+  check reject "run: nyrend: model $m failed loaded in 1515 ms, threshold 0.967"
+  check reject "run: nyrend: model x$m loaded in 1515 ms, threshold 0.967"
+  check reject "run: nyrend: model $m.part loaded in 1515 ms, threshold 0.967"
+  check reject "run: nyrend: model nyren-1X Q4_K_M.gguf loaded in 1515 ms, threshold 0.967"
+  check reject "run: nyrend: model other.gguf loaded in 1515 ms, threshold 0.967"
   check reject "run: nyrend: load model /var/lib/nyren/models/$m: llama: failed to load"
   check reject "run: nyrend: built without the llama feature, ignoring model /var/lib/nyren/models/$m"
   check reject "nyrend: model $m loaded in 1515 ms, threshold 0.9"
@@ -93,7 +93,11 @@ model_url=${MODEL_URL:-$(sed -n 's/^default_model=//p' "$root/packaging/install.
 model_name=${model_url%%[?#]*}
 model_name=$(printf '%s' "${model_name##*/}" | tr -c 'A-Za-z0-9._-' _)
 case "$model_name" in ''|.*) model_name=model.gguf ;; *.gguf) ;; *) model_name=$model_name.gguf ;; esac
-threshold=${EXPECT_THRESHOLD:-0.9}
+# nyrend picks the threshold from the model's file name (decide::model_threshold): 0.967 for a name
+# starting with nyren-1, 0.9 for any other. Default the expectation the same way so a custom MODEL_URL
+# image matches without an override; EXPECT_THRESHOLD forces one.
+case "$model_name" in nyren-1*) model_threshold=0.967 ;; *) model_threshold=0.9 ;; esac
+threshold=${EXPECT_THRESHOLD:-$model_threshold}
 [[ $threshold =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "image-test: EXPECT_THRESHOLD must be a number, got '$threshold'" >&2; exit 1; }
 expect() { grep -qE "$1" "$work/result.txt" || { echo "image-test: expected $2" >&2; exit 1; }; }
 expect '^cloud-init rc=0$' "cloud-init to finish without errors"
